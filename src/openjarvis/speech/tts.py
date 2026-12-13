@@ -55,7 +55,13 @@ class EdgeSpeaker:
 
     name = "edge"
 
-    def __init__(self, voice: str, rate_pct: int = 0, platform: PlatformAdapter | None = None):
+    def __init__(
+        self,
+        voice: str,
+        rate_pct: int = 0,
+        platform: PlatformAdapter | None = None,
+        pitch_pct: int = 0,
+    ):
         try:
             import edge_tts
         except ImportError as exc:
@@ -67,6 +73,8 @@ class EdgeSpeaker:
         self.voice = voice or DEFAULT_TTS_VOICES["edge"]
         # edge-tts wants a signed percentage string.
         self.rate = f"{rate_pct:+d}%"
+        # edge-tts pitch is a signed number of hertz.
+        self.pitch = f"{pitch_pct:+d}Hz"
         self.platform = platform or get_adapter()
 
     def speak(self, text: str, *, block: bool = True) -> None:
@@ -85,7 +93,9 @@ class EdgeSpeaker:
                 path.unlink(missing_ok=True)
 
     async def _synthesize(self, text: str, path: Path) -> None:
-        communicate = self._edge.Communicate(text, self.voice, rate=self.rate)
+        communicate = self._edge.Communicate(
+            text, self.voice, rate=self.rate, pitch=self.pitch
+        )
         await communicate.save(str(path))
 
     def stop(self) -> None:
@@ -226,7 +236,11 @@ def build_speaker(settings: Settings) -> Speaker:
 def _make(engine: str, settings: Settings) -> Speaker:
     speech = settings.speech
     if engine == "edge":
-        return EdgeSpeaker(speech.resolved_tts_voice("edge"), speech.tts_rate_pct)
+        return EdgeSpeaker(
+            speech.resolved_tts_voice("edge"),
+            speech.tts_rate_pct,
+            pitch_pct=speech.tts_pitch_pct,
+        )
     if engine == "system":
         return SystemSpeaker(speech.resolved_tts_voice("system"), speech.tts_rate_wpm)
     if engine in ("openai", "groq"):

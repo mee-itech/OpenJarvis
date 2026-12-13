@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..console import get_logger
-from ..errors import JarvisError, SafetyError, ToolError
+from ..errors import JarvisError, ProviderError, SafetyError, ToolError
 from ..llm.base import Completion, LLMProvider, Message, ToolCall
 from ..platforms import get_adapter
 from ..safety.confirm import Confirmer, ConsoleConfirmer
@@ -113,6 +113,66 @@ class Agent:
                 "Could you break it into smaller pieces?"
             )
             log.warning("hit max_steps=%d without a final answer", self.settings.llm.max_steps)
+
+        stats.seconds = time.monotonic() - started
+        self.last_stats = stats
+        self._trim_history()
+        return reply or "Done."
+
+    def ask_streaming(self, user_text: str, on_text: Callable[[str], None]) -> str:
+        """Run a turn like :meth:`ask`, forwarding generated text as it arrives."""
+        started = time.monotonic()
+        stats = TurnStats()
+        self._history.append(Message.user(user_text))
+        schemas = self.registry.schemas()
+        reply = ""
+
+        for step in range(1, self.settings.llm.max_steps + 1):
+            stats.steps = step
+            self.events.fire("on_thinking")
+            messages = [self._system, *self._history]
+            stream_method = getattr(self.provider, "stream", None)
+            completion: Completion | None = None
+            step_emitted_text = False
+
+            if stream_method is None:
+                completion = self.provider.complete(messages, schemas)
+                if not completion.wants_tools and completion.message.content:
+                    on_text(completion.message.content)
+                    step_emitted_text = True
+            else:
+                for event in stream_method(messages, schemas):
+                    if event.text_delta:
+                        on_text(event.text_delta)
+                        step_emitted_text = True
+                    if event.completion is not None:
+                        completion = event.completion
+                if completion is None:
+                    raise ProviderError("The streaming provider ended without a completion.")
+
+            stats.prompt_tokens += completion.prompt_tokens
+            stats.completion_tokens += completion.completion_tokens
+            self._history.append(completion.message)
+
+            if not completion.wants_tools:
+                reply = (completion.message.content or "").strip()
+                if reply and not step_emitted_text:
+                    on_text(reply)
+                break
+
+            stats.tool_calls += len(completion.message.tool_calls)
+            early_reply = self._run_tool_calls(completion)
+            if early_reply is not None:
+                reply = early_reply
+                on_text(reply)
+                break
+        else:
+            reply = (
+                "I got stuck working on that - I tried several steps without finishing. "
+                "Could you break it into smaller pieces?"
+            )
+            log.warning("hit max_steps=%d without a final answer", self.settings.llm.max_steps)
+            on_text(reply)
 
         stats.seconds = time.monotonic() - started
         self.last_stats = stats

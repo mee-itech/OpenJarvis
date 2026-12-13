@@ -99,6 +99,7 @@ class SpeechConfig(BaseModel):
     tts_voice: str | None = None  # None = the engine's default (see DEFAULT_TTS_VOICES)
     # Speaking rate. edge-tts takes a percentage delta ("+10%"); pyttsx3 takes words/min.
     tts_rate_pct: int = 0
+    tts_pitch_pct: int = -5
     tts_rate_wpm: int = 190
     # Fall back to the offline engine if the network-backed one fails mid-session.
     tts_fallback: TTSEngine = "system"

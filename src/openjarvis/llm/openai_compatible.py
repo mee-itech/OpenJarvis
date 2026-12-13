@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import openai
@@ -16,7 +17,7 @@ import openai
 from ..config import DEFAULT_LLM_MODELS, Settings
 from ..console import get_logger
 from ..errors import ProviderError
-from .base import Completion, Message, ToolCall
+from .base import Completion, Message, StreamEvent, ToolCall
 
 log = get_logger("llm")
 
@@ -95,6 +96,128 @@ class OpenAICompatibleProvider:
             prompt_tokens=getattr(usage, "prompt_tokens", 0) or 0,
             completion_tokens=getattr(usage, "completion_tokens", 0) or 0,
         )
+
+    def stream(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> Iterator[StreamEvent]:
+        """Stream text deltas and finish with a fully assembled completion.
+
+        Tool-call fragments are accumulated by index and are never exposed as executable
+        calls until the stream has completed. Transient failures retry only before text
+        has been emitted, avoiding duplicate text in callers that already displayed it.
+        """
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [message.to_wire() for message in messages],
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        delay = 1.0
+        for attempt in range(1, self.max_retries + 1):
+            content_parts: list[str] = []
+            tool_parts: dict[int, dict[str, str]] = {}
+            finish_reason: str | None = None
+            prompt_tokens = completion_tokens = 0
+            emitted_text = False
+            try:
+                response = self._request(
+                    lambda: self._client.chat.completions.create(**payload, stream=True)
+                )
+                for chunk in response:
+                    usage = getattr(chunk, "usage", None)
+                    if usage is not None:
+                        prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
+                        completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    finish_reason = choice.finish_reason or finish_reason
+                    delta = choice.delta
+                    text_delta = getattr(delta, "content", None)
+                    if isinstance(text_delta, str) and text_delta:
+                        content_parts.append(text_delta)
+                        emitted_text = True
+                        yield StreamEvent(text_delta=text_delta)
+
+                    for raw_call in getattr(delta, "tool_calls", None) or []:
+                        index = getattr(raw_call, "index", None)
+                        if index is None:
+                            raise ProviderError("Streamed tool call did not include an index.")
+                        parts = tool_parts.setdefault(
+                            index, {"id": "", "type": "", "name": "", "arguments": ""}
+                        )
+                        call_id = getattr(raw_call, "id", None)
+                        if call_id:
+                            parts["id"] += call_id
+                        call_type = getattr(raw_call, "type", None)
+                        if call_type:
+                            parts["type"] += call_type
+                        function = getattr(raw_call, "function", None)
+                        if function is not None:
+                            parts["name"] += getattr(function, "name", None) or ""
+                            parts["arguments"] += getattr(function, "arguments", None) or ""
+
+                tool_calls = []
+                for index in sorted(tool_parts):
+                    parts = tool_parts[index]
+                    if parts["type"] not in ("", "function"):
+                        log.warning("ignoring unsupported streamed tool type %r", parts["type"])
+                        continue
+                    if not parts["id"] or not parts["name"]:
+                        raise ProviderError("Stream ended with an incomplete tool call.")
+                    tool_calls.append(
+                        ToolCall(
+                            id=parts["id"],
+                            name=parts["name"],
+                            arguments=parts["arguments"] or "{}",
+                        )
+                    )
+
+                completion = Completion(
+                    message=Message.assistant("".join(content_parts) or None, tool_calls),
+                    finish_reason=finish_reason,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
+                yield StreamEvent(completion=completion)
+                return
+            except _RETRYABLE as exc:
+                if emitted_text or attempt == self.max_retries:
+                    raise ProviderError(
+                        f"{self.name} stream failed after {attempt} attempt(s): {exc}"
+                    ) from exc
+                log.warning(
+                    "%s stream failed (%s), retrying in %.1fs [%d/%d]",
+                    self.name, type(exc).__name__, delay, attempt, self.max_retries,
+                )
+                time.sleep(delay)
+                delay *= 2
+            except openai.AuthenticationError as exc:
+                raise ProviderError(f"{self.name} rejected the API key.") from exc
+            except openai.NotFoundError as exc:
+                raise ProviderError(
+                    f"{self.name} does not have a model named {self.model!r}."
+                ) from exc
+            except openai.BadRequestError as exc:
+                if _is_tool_use_failure(exc) and not emitted_text and attempt < self.max_retries:
+                    log.warning(
+                        "%s produced a malformed tool call, retrying [%d/%d]",
+                        self.name, attempt, self.max_retries,
+                    )
+                    time.sleep(delay)
+                    delay *= 2
+                    continue
+                if _is_tool_use_failure(exc):
+                    raise ProviderError(
+                        f"{self.name}/{self.model} produced an invalid streamed tool call."
+                    ) from exc
+                raise ProviderError(f"{self.name} rejected the request: {exc}") from exc
 
     # ----------------------------------------------------------------- audio
 

@@ -1,0 +1,477 @@
+"""Tkinter desktop interface for OpenJarvis with text chat and speech output.
+
+Run from the repository root with ``python -m openjarvis.gui``. This module is
+deliberately separate from the CLI and does not implement microphone input or TTS.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import re
+import threading
+import tkinter as tk
+from datetime import datetime
+
+from .agent.loop import Agent, AgentEvents
+from .config import Settings
+from .llm.openai_compatible import build_provider
+from .speech.tts import build_speaker
+from .tools.registry import default_registry
+
+
+BG = "#07111f"
+PANEL = "#0b192a"
+PANEL_LIGHT = "#10233a"
+PANEL_HOVER = "#142a43"
+CYAN = "#29d9ff"
+BLUE = "#398cff"
+TEXT = "#e6f3ff"
+MUTED = "#849bb3"
+GREEN = "#52e0b1"
+LINE = "#17314a"
+FONT = "Segoe UI"
+
+
+class _GuiConfirmer:
+    """Decline tools that need an interactive confirmation in this GUI version."""
+
+    def confirm(self, title: str, detail: str) -> bool:
+        return False
+
+
+class OpenJarvisGUI:
+    """Build and manage the OpenJarvis desktop chat."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.root.title("OpenJarvis")
+        self.root.geometry("1360x820")
+        self.root.minsize(900, 600)
+        self.root.configure(bg=BG)
+        self.active_nav = "Chat"
+        self.result_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.processing = False
+        self.agent: Agent | None = None
+        self.agent_error: str | None = None
+        self.speaker = None
+        self.speaker_error: str | None = None
+        self.streaming_response_text = ""
+        self.streaming_response_label: tk.Label | None = None
+
+        try:
+            self.settings = Settings.load()
+            self.settings.override(provider="groq")
+            self.settings.speech.tts_engine = "edge"
+            self.settings.speech.tts_voice = "en-US-ChristopherNeural"
+            self.settings.speech.tts_rate_pct = -8
+            self.settings.speech.tts_pitch_pct = -5
+            self.agent = Agent(
+                settings=self.settings,
+                provider=build_provider(self.settings, provider="groq"),
+                registry=default_registry(),
+                confirmer=_GuiConfirmer(),
+                events=AgentEvents(),
+            )
+        except Exception as exc:
+            self.agent_error = self._safe_error_text(exc)
+
+        if hasattr(self, "settings"):
+            try:
+                self.speaker = build_speaker(self.settings)
+            except Exception as exc:
+                self.speaker_error = self._safe_error_text(exc)
+
+        self._build_layout()
+        self._add_message(
+            "assistant",
+            "Systems online. Send a message to start a conversation with OpenJarvis.",
+            "JARVIS  /  READY",
+        )
+        self.root.after(100, self._process_queue)
+
+    @staticmethod
+    def _safe_error_text(exc: Exception) -> str:
+        """Format an error for chat while ensuring the Groq key is never shown."""
+        message = str(exc) or exc.__class__.__name__
+        api_key = os.environ.get("GROQ_API_KEY", "")
+        if api_key:
+            message = message.replace(api_key, "[redacted]")
+        return f"{exc.__class__.__name__}: {message}"
+
+    def _build_layout(self) -> None:
+        """Create the three responsive columns and their main panels."""
+        self.root.grid_rowconfigure(0, weight=1)
+        self.root.grid_columnconfigure(0, minsize=190, weight=0)
+        self.root.grid_columnconfigure(1, minsize=420, weight=1)
+        self.root.grid_columnconfigure(2, minsize=240, weight=0)
+
+        self._build_sidebar()
+        self._build_chat_panel()
+        self._build_status_panel()
+
+    def _build_sidebar(self) -> None:
+        sidebar = tk.Frame(self.root, bg=PANEL, padx=18, pady=24)
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_rowconfigure(6, weight=1)
+
+        brand = tk.Frame(sidebar, bg=PANEL)
+        brand.pack(fill="x", pady=(2, 38))
+        mark = tk.Canvas(brand, width=38, height=38, bg=PANEL, highlightthickness=0)
+        mark.pack(side="left", padx=(0, 10))
+        mark.create_oval(4, 4, 34, 34, outline=CYAN, width=2)
+        mark.create_oval(12, 12, 26, 26, fill=BLUE, outline="")
+        tk.Label(brand, text="OPEN", bg=PANEL, fg=TEXT, font=(FONT, 12, "bold")).pack(
+            anchor="w", pady=(2, 0)
+        )
+        tk.Label(brand, text="JARVIS", bg=PANEL, fg=CYAN, font=(FONT, 10, "bold")).pack(
+            anchor="w"
+        )
+
+        tk.Label(
+            sidebar, text="WORKSPACE", bg=PANEL, fg=MUTED, font=(FONT, 8, "bold")
+        ).pack(anchor="w", pady=(0, 10))
+        for label, icon in (("Chat", "◈"), ("History", "◷"), ("Settings", "⚙")):
+            self._nav_button(sidebar, label, icon)
+
+        tk.Frame(sidebar, bg=LINE, height=1).pack(fill="x", pady=22)
+        tk.Label(sidebar, text="SESSION", bg=PANEL, fg=MUTED, font=(FONT, 8, "bold")).pack(
+            anchor="w", pady=(0, 10)
+        )
+        session_text = "GROQ PROVIDER\nConnection on request"
+        tk.Label(
+            sidebar,
+            text=session_text,
+            justify="left",
+            bg=PANEL,
+            fg=MUTED,
+            font=(FONT, 9),
+        ).pack(anchor="w")
+
+        profile = tk.Frame(sidebar, bg=PANEL_LIGHT, padx=10, pady=10)
+        profile.pack(side="bottom", fill="x")
+        tk.Label(profile, text="JD", bg="#173954", fg=CYAN, width=3, height=1,
+                 font=(FONT, 10, "bold")).pack(side="left", padx=(0, 9))
+        tk.Label(profile, text="Local user\nDesktop session", bg=PANEL_LIGHT, fg=TEXT,
+                 justify="left", font=(FONT, 9)).pack(side="left")
+
+    def _nav_button(self, parent: tk.Widget, label: str, icon: str) -> None:
+        button = tk.Button(
+            parent,
+            text=f"{icon}   {label}",
+            command=lambda: self._select_nav(label),
+            anchor="w",
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=10,
+            bg=PANEL_LIGHT if label == self.active_nav else PANEL,
+            fg=CYAN if label == self.active_nav else MUTED,
+            activebackground=PANEL_HOVER,
+            activeforeground=TEXT,
+            font=(FONT, 10, "bold" if label == self.active_nav else "normal"),
+            cursor="hand2",
+        )
+        button.pack(fill="x", pady=2)
+
+    def _select_nav(self, label: str) -> None:
+        """Update the selected navigation item without leaving the preview screen."""
+        self.active_nav = label
+        for child in self.root.winfo_children()[0].winfo_children():
+            if isinstance(child, tk.Button):
+                selected = child.cget("text").endswith(label)
+                child.configure(
+                    bg=PANEL_LIGHT if selected else PANEL,
+                    fg=CYAN if selected else MUTED,
+                    font=(FONT, 10, "bold" if selected else "normal"),
+                )
+
+    def _build_chat_panel(self) -> None:
+        main = tk.Frame(self.root, bg=BG, padx=24, pady=20)
+        main.grid(row=0, column=1, sticky="nsew")
+        main.grid_rowconfigure(1, weight=1)
+        main.grid_columnconfigure(0, weight=1)
+
+        header = tk.Frame(main, bg=BG)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 18))
+        tk.Label(header, text="Command Center", bg=BG, fg=TEXT,
+                 font=(FONT, 19, "bold")).pack(side="left")
+        tk.Label(header, text="  /  CHAT", bg=BG, fg=CYAN,
+                 font=(FONT, 9, "bold")).pack(side="left", pady=(7, 0))
+        tk.Label(header, text="●  ALL SYSTEMS NOMINAL", bg=BG, fg=GREEN,
+                 font=(FONT, 8, "bold")).pack(side="right", pady=(7, 0))
+
+        chat_card = tk.Frame(main, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        chat_card.grid(row=1, column=0, sticky="nsew")
+        chat_card.grid_rowconfigure(0, weight=1)
+        chat_card.grid_columnconfigure(0, weight=1)
+
+        self.chat_canvas = tk.Canvas(chat_card, bg=PANEL, highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(chat_card, orient="vertical", command=self.chat_canvas.yview,
+                                 bg=PANEL, troughcolor=PANEL)
+        self.chat_canvas.configure(yscrollcommand=scrollbar.set)
+        self.chat_canvas.grid(row=0, column=0, sticky="nsew", padx=(12, 0), pady=12)
+        scrollbar.grid(row=0, column=1, sticky="ns", pady=12, padx=(0, 6))
+        self.message_frame = tk.Frame(self.chat_canvas, bg=PANEL)
+        self.message_window = self.chat_canvas.create_window(
+            (0, 0), window=self.message_frame, anchor="nw"
+        )
+        self.message_frame.bind("<Configure>", self._update_scroll_region)
+        self.chat_canvas.bind("<Configure>", self._resize_message_frame)
+        self.chat_canvas.bind_all("<MouseWheel>", self._scroll_chat)
+
+        composer = tk.Frame(main, bg=PANEL, padx=12, pady=10,
+                            highlightbackground=LINE, highlightthickness=1)
+        composer.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        composer.grid_columnconfigure(0, weight=1)
+        self.input_var = tk.StringVar()
+        self.input = tk.Entry(
+            composer, textvariable=self.input_var, bg=PANEL, fg=TEXT,
+            insertbackground=CYAN, relief="flat", bd=0, font=(FONT, 11),
+        )
+        self.input.grid(row=0, column=0, sticky="ew", ipady=7, padx=(4, 12))
+        self.input.insert(0, "Type a message to Jarvis...")
+        self.input.configure(fg=MUTED)
+        self.input.bind("<FocusIn>", self._clear_placeholder)
+        self.input.bind("<Return>", self._send_from_keyboard)
+        self.send_button = tk.Button(
+            composer, text="SEND  ➤", command=self._send_message,
+            bg=BLUE, fg="white", activebackground=CYAN, activeforeground=BG,
+            relief="flat", bd=0, padx=16, pady=8, font=(FONT, 9, "bold"),
+            cursor="hand2",
+        )
+        self.send_button.grid(row=0, column=1)
+        tk.Label(main, text="Enter to send   ·   Groq AI",
+                 bg=BG, fg=MUTED, font=(FONT, 8)).grid(row=3, column=0, sticky="e", pady=(7, 0))
+
+    def _build_status_panel(self) -> None:
+        side = tk.Frame(self.root, bg=PANEL, padx=18, pady=24)
+        side.grid(row=0, column=2, sticky="nsew")
+        tk.Label(side, text="SYSTEM STATUS", bg=PANEL, fg=TEXT,
+                 font=(FONT, 10, "bold")).pack(anchor="w")
+        tk.Label(side, text="LIVE OVERVIEW", bg=PANEL, fg=MUTED,
+                 font=(FONT, 8, "bold")).pack(anchor="w", pady=(3, 14))
+
+        self.visualizer = tk.Canvas(side, height=190, bg=PANEL, highlightthickness=0)
+        self.visualizer.pack(fill="x", pady=(0, 12))
+        self.visualizer.bind("<Configure>", self._draw_visualizer)
+        self._draw_visualizer()
+
+        tk.Label(side, text="JARVIS CORE", bg=PANEL, fg=CYAN,
+                 font=(FONT, 8, "bold")).pack(pady=(0, 14))
+        self._status_row(side, "Application", "READY", GREEN)
+        backend_state = "GROQ CONFIGURED" if self.agent else "CONFIG NEEDED"
+        backend_color = GREEN if self.agent else MUTED
+        self._status_row(side, "AI backend", backend_state, backend_color)
+        self._status_row(side, "Microphone", "DISABLED", MUTED)
+        self.audio_status_label = self._status_row(side, "Audio output", "IDLE", MUTED)
+
+        tk.Frame(side, bg=LINE, height=1).pack(fill="x", pady=20)
+        tk.Label(side, text="SESSION ACTIVITY", bg=PANEL, fg=TEXT,
+                 font=(FONT, 9, "bold")).pack(anchor="w", pady=(0, 12))
+        tk.Label(side, text="◉   Desktop UI initialized", bg=PANEL, fg=MUTED,
+                 font=(FONT, 9), anchor="w").pack(fill="x", pady=4)
+        tk.Label(side, text="◉   Awaiting local input", bg=PANEL, fg=MUTED,
+                 font=(FONT, 9), anchor="w").pack(fill="x", pady=4)
+
+        version = tk.Frame(side, bg=PANEL_LIGHT, padx=11, pady=10)
+        version.pack(side="bottom", fill="x")
+        tk.Label(version, text="OPENJARVIS  ·  V1", bg=PANEL_LIGHT, fg=CYAN,
+                 font=(FONT, 8, "bold")).pack(anchor="w")
+        tk.Label(version, text="Interface preview", bg=PANEL_LIGHT, fg=MUTED,
+                 font=(FONT, 8)).pack(anchor="w", pady=(3, 0))
+
+    def _status_row(
+        self, parent: tk.Widget, name: str, state: str, color: str
+    ) -> tk.Label:
+        row = tk.Frame(parent, bg=PANEL)
+        row.pack(fill="x", pady=5)
+        tk.Label(row, text=name, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left")
+        state_label = tk.Label(row, text=state, bg=PANEL, fg=color, font=(FONT, 7, "bold"))
+        state_label.pack(side="right")
+        return state_label
+
+    def _draw_visualizer(self, _event: tk.Event | None = None) -> None:
+        """Draw the placeholder orb and concentric rings at the current canvas size."""
+        canvas = self.visualizer
+        canvas.delete("all")
+        width = max(canvas.winfo_width(), 180)
+        height = max(canvas.winfo_height(), 150)
+        cx, cy = width / 2, height / 2
+        for radius, color, line_width in ((70, "#12344f", 1), (57, "#174a6b", 1), (43, "#1e7294", 1)):
+            canvas.create_oval(cx-radius, cy-radius, cx+radius, cy+radius,
+                               outline=color, width=line_width)
+        canvas.create_oval(cx-31, cy-31, cx+31, cy+31,
+                           fill="#10334e", outline=CYAN, width=2)
+        canvas.create_oval(cx-19, cy-19, cx+19, cy+19,
+                           fill=BLUE, outline="#93f0ff", width=1)
+        canvas.create_oval(cx-8, cy-8, cx+8, cy+8, fill="#baf7ff", outline="")
+        for dx, dy in ((-67, -13), (55, -43), (43, 57), (-48, 48)):
+            canvas.create_oval(cx+dx-2, cy+dy-2, cx+dx+2, cy+dy+2,
+                               fill=CYAN, outline="")
+
+    def _update_scroll_region(self, _event: tk.Event | None = None) -> None:
+        self.chat_canvas.configure(scrollregion=self.chat_canvas.bbox("all"))
+        self.chat_canvas.yview_moveto(1.0)
+
+    def _resize_message_frame(self, event: tk.Event) -> None:
+        self.chat_canvas.itemconfigure(self.message_window, width=event.width)
+
+    def _scroll_chat(self, event: tk.Event) -> None:
+        if self.chat_canvas.winfo_exists():
+            self.chat_canvas.yview_scroll(int(-event.delta / 120), "units")
+
+    def _add_message(
+        self, speaker: str, text: str, timestamp: str | None = None
+    ) -> tk.Label:
+        """Append a left or right aligned chat bubble to the scrollable message list."""
+        is_user = speaker == "user"
+        row = tk.Frame(self.message_frame, bg=PANEL)
+        row.pack(fill="x", padx=12, pady=(8, 4))
+        bubble = tk.Frame(
+            row,
+            bg="#102c47" if is_user else PANEL_LIGHT,
+            padx=13,
+            pady=10,
+            highlightbackground="#1e6b91" if is_user else LINE,
+            highlightthickness=1,
+        )
+        bubble.pack(side="right" if is_user else "left", anchor="e" if is_user else "w")
+        bubble.bind("<Configure>", lambda event: None)
+        tk.Label(
+            bubble,
+            text="YOU" if is_user else "JARVIS",
+            bg=bubble.cget("bg"),
+            fg=CYAN if is_user else BLUE,
+            font=(FONT, 8, "bold"),
+        ).pack(anchor="w", pady=(0, 5))
+        message_label = tk.Label(
+            bubble,
+            text=text,
+            bg=bubble.cget("bg"),
+            fg=TEXT,
+            justify="left",
+            anchor="w",
+            wraplength=480,
+            font=(FONT, 10),
+        )
+        message_label.pack(anchor="w")
+        tk.Label(
+            bubble,
+            text=timestamp or datetime.now().strftime("%H:%M"),
+            bg=bubble.cget("bg"),
+            fg=MUTED,
+            font=(FONT, 7),
+        ).pack(anchor="e", pady=(6, 0))
+        return message_label
+
+    def _clear_placeholder(self, _event: tk.Event) -> None:
+        if self.input_var.get() == "Type a message to Jarvis...":
+            self.input_var.set("")
+            self.input.configure(fg=TEXT)
+
+    def _send_from_keyboard(self, _event: tk.Event) -> str:
+        self._send_message()
+        return "break"
+
+    def _send_message(self) -> None:
+        """Submit one message to the persistent Agent on a background thread."""
+        if self.processing:
+            return
+        message = self.input_var.get().strip()
+        if not message or message == "Type a message to Jarvis...":
+            return
+        self._add_message("user", message)
+        self.input_var.set("")
+        if self.agent is None:
+            self._add_message("assistant", f"Unable to start the AI agent: {self.agent_error}")
+            return
+
+        self.streaming_response_text = ""
+        self.streaming_response_label = None
+        self.processing = True
+        self.send_button.configure(state=tk.DISABLED, text="WORKING...")
+        worker = threading.Thread(target=self._ask_agent, args=(message,), daemon=True)
+        worker.start()
+
+    def _ask_agent(self, message: str) -> None:
+        """Stream Agent text and speak complete sentences without touching Tk widgets."""
+        speech_buffer = ""
+        speech_failed = False
+        speaker_available = self.speaker is not None
+
+        def on_text(delta: str) -> None:
+            nonlocal speech_buffer, speech_failed
+            self.result_queue.put(("delta", delta))
+            if self.speaker is None or speech_failed:
+                return
+
+            speech_buffer += delta
+            sentences = re.split(r"(?<=[.!?])\s+", speech_buffer)
+            speech_buffer = sentences.pop()
+            for sentence in sentences:
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                self.result_queue.put(("speaking", ""))
+                try:
+                    self.speaker.speak(sentence, block=True)
+                except Exception as exc:
+                    speech_failed = True
+                    self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+                    break
+
+        succeeded = False
+        try:
+            if self.agent is None:
+                raise RuntimeError("The AI agent is not configured.")
+            self.agent.ask_streaming(message, on_text)
+            succeeded = True
+        except Exception as exc:
+            self.result_queue.put(("error", self._safe_error_text(exc)))
+        if succeeded and self.speaker is not None and not speech_failed and speech_buffer.strip():
+            self.result_queue.put(("speaking", ""))
+            try:
+                self.speaker.speak(speech_buffer.strip(), block=True)
+            except Exception as exc:
+                self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+        elif succeeded and not speaker_available:
+            detail = self.speaker_error or "The configured speaker is unavailable."
+            self.result_queue.put(("tts_error", detail))
+        self.result_queue.put(("done", ""))
+
+    def _process_queue(self) -> None:
+        """Apply worker results on Tk's main thread and continue polling the queue."""
+        try:
+            while True:
+                kind, message = self.result_queue.get_nowait()
+                if kind == "delta":
+                    if self.streaming_response_label is None:
+                        self.streaming_response_label = self._add_message("assistant", "")
+                    self.streaming_response_text += message
+                    self.streaming_response_label.configure(text=self.streaming_response_text)
+                elif kind == "error":
+                    self._add_message("assistant", f"Request failed: {message}")
+                elif kind == "speaking":
+                    self.audio_status_label.configure(text="SPEAKING", fg=CYAN)
+                elif kind == "tts_error":
+                    self._add_message("assistant", f"Speech failed: {message}")
+                elif kind == "done":
+                    self.audio_status_label.configure(text="IDLE", fg=MUTED)
+                    self.processing = False
+                    self.send_button.configure(state=tk.NORMAL, text="SEND  ➤")
+                    self.input.focus_set()
+        except queue.Empty:
+            pass
+        self.root.after(100, self._process_queue)
+
+
+def main() -> None:
+    """Start the OpenJarvis desktop window."""
+    root = tk.Tk()
+    OpenJarvisGUI(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

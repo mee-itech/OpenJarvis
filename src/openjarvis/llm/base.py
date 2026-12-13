@@ -8,6 +8,7 @@ Ollama's native API, ...) can be added without touching the agent loop.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -93,6 +94,14 @@ class Completion:
         return bool(self.message.tool_calls)
 
 
+@dataclass(slots=True)
+class StreamEvent:
+    """One incremental text fragment or the completed assistant turn."""
+
+    text_delta: str = ""
+    completion: Completion | None = None
+
+
 class LLMProvider(Protocol):
     """The only surface the agent loop depends on."""
 
@@ -104,5 +113,11 @@ class LLMProvider(Protocol):
         messages: list[Message],
         tools: list[dict[str, Any]] | None = None,
     ) -> Completion: ...
+
+    def stream(
+        self,
+        messages: list[Message],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> Iterator[StreamEvent]: ...
 
     def transcribe(self, audio: bytes, *, filename: str = "speech.wav") -> str: ...

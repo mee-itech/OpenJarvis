@@ -175,12 +175,15 @@ def _run_voice(
 
 @app.command()
 def chat(ctx: typer.Context) -> None:
-    """Text conversation in the terminal - no microphone involved."""
+    """Text conversation with spoken responses - no microphone required."""
+    from .speech.tts import build_speaker
+
     state: CliState = ctx.obj
     agent = state.build_agent()
+    speaker = build_speaker(state.settings)
 
     console.print()
-    console.print("[jarvis]OpenJarvis[/jarvis] [muted]text mode[/muted]")
+    console.print("[jarvis]OpenJarvis[/jarvis] [muted]text mode + voice output[/muted]")
     console.print(
         f"[muted]  {agent.provider.name}/{agent.provider.model}   "
         f"{len(agent.registry)} tools   safety: {agent.policy.describe()}[/muted]"
@@ -194,14 +197,18 @@ def chat(ctx: typer.Context) -> None:
         except (EOFError, KeyboardInterrupt):
             console.print()
             break
+
         if not line:
             continue
+
         if line in {"/exit", "/quit", "exit", "quit"}:
             break
+
         if line == "/reset":
             agent.reset()
             say_tool("conversation reset")
             continue
+
         if line == "/tools":
             _print_tools(agent.registry)
             continue
@@ -211,7 +218,14 @@ def chat(ctx: typer.Context) -> None:
         except JarvisError as exc:
             say_error(exc.message, exc.hint)
             continue
+
         say_jarvis(reply)
+
+        try:
+            speaker.speak(reply, block=True)
+        except JarvisError as exc:
+            say_error(exc.message, exc.hint)
+
         stats = agent.last_stats
         console.print(
             f"[muted]  {stats.steps} steps, {stats.tool_calls} tool calls, "
