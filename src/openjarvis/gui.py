@@ -11,6 +11,7 @@ import queue
 import re
 import threading
 import tkinter as tk
+from dataclasses import dataclass
 from datetime import datetime
 
 from .agent.loop import Agent, AgentEvents
@@ -34,10 +35,50 @@ FONT = "Segoe UI"
 
 
 class _GuiConfirmer:
-    """Decline tools that need an interactive confirmation in this GUI version."""
+    """Request a user decision through Tk's main-thread queue and wait for it."""
+
+    def __init__(
+        self,
+        result_queue: queue.Queue[tuple[str, object]],
+        pending_events: set[threading.Event],
+        pending_lock: threading.Lock,
+        closing_event: threading.Event,
+    ) -> None:
+        self.result_queue = result_queue
+        self.pending_events = pending_events
+        self.pending_lock = pending_lock
+        self.closing_event = closing_event
 
     def confirm(self, title: str, detail: str) -> bool:
-        return False
+        if self.closing_event.is_set():
+            return False
+
+        decision_event = threading.Event()
+        request = _ConfirmationRequest(title, detail, decision_event)
+        with self.pending_lock:
+            if self.closing_event.is_set():
+                return False
+            self.pending_events.add(decision_event)
+
+        try:
+            self.result_queue.put(("confirmation", request))
+            while not decision_event.wait(timeout=0.1):
+                if self.closing_event.is_set():
+                    decision_event.set()
+            return request.decision and not self.closing_event.is_set()
+        finally:
+            with self.pending_lock:
+                self.pending_events.discard(decision_event)
+
+
+@dataclass
+class _ConfirmationRequest:
+    """Thread-safe payload shared between the worker and Tk confirmation dialog."""
+
+    title: str
+    detail: str
+    decision_event: threading.Event
+    decision: bool = False
 
 
 class OpenJarvisGUI:
@@ -50,7 +91,12 @@ class OpenJarvisGUI:
         self.root.minsize(900, 600)
         self.root.configure(bg=BG)
         self.active_nav = "Chat"
-        self.result_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.pending_confirmation_events: set[threading.Event] = set()
+        self.confirmation_lock = threading.Lock()
+        self.closing_event = threading.Event()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.bind("<Destroy>", self._on_root_destroyed, add="+")
         self.processing = False
         self.agent: Agent | None = None
         self.agent_error: str | None = None
@@ -70,7 +116,12 @@ class OpenJarvisGUI:
                 settings=self.settings,
                 provider=build_provider(self.settings, provider="groq"),
                 registry=default_registry(),
-                confirmer=_GuiConfirmer(),
+                confirmer=_GuiConfirmer(
+                    self.result_queue,
+                    self.pending_confirmation_events,
+                    self.confirmation_lock,
+                    self.closing_event,
+                ),
                 events=AgentEvents(),
             )
         except Exception as exc:
@@ -98,6 +149,112 @@ class OpenJarvisGUI:
         if api_key:
             message = message.replace(api_key, "[redacted]")
         return f"{exc.__class__.__name__}: {message}"
+
+    def _on_close(self) -> None:
+        """Decline outstanding confirmations and unblock waiters before closing Tk."""
+        self._release_confirmation_waiters()
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass
+
+    def _on_root_destroyed(self, event: tk.Event) -> None:
+        """Also release waiters if Tk destroys the root outside the close button."""
+        if event.widget is self.root:
+            self._release_confirmation_waiters()
+
+    def _release_confirmation_waiters(self) -> None:
+        """Mark shutdown and wake every worker waiting for a tool decision."""
+        if self.closing_event.is_set():
+            return
+        self.closing_event.set()
+        with self.confirmation_lock:
+            pending = tuple(self.pending_confirmation_events)
+        for decision_event in pending:
+            decision_event.set()
+
+    def _show_confirmation_dialog(self, request: _ConfirmationRequest) -> None:
+        """Present an explicit approve/decline dialog on Tk's main thread."""
+        if self.closing_event.is_set():
+            self._resolve_confirmation(request, False)
+            return
+
+        dialog: tk.Toplevel | None = None
+
+        def finish(approved: bool) -> None:
+            if request.decision_event.is_set():
+                return
+            self._resolve_confirmation(
+                request, approved and not self.closing_event.is_set()
+            )
+            if dialog is not None:
+                try:
+                    dialog.grab_release()
+                    dialog.destroy()
+                except tk.TclError:
+                    pass
+
+        try:
+            dialog = tk.Toplevel(self.root)
+            dialog.title("Confirm tool action")
+            dialog.transient(self.root)
+            dialog.resizable(False, False)
+            dialog.configure(bg=PANEL, padx=18, pady=16)
+            dialog.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+            dialog.bind("<Escape>", lambda _event: finish(False))
+
+            tk.Label(dialog, text="APPROVAL REQUIRED", bg=PANEL, fg=CYAN,
+                     font=(FONT, 9, "bold")).pack(anchor="w", pady=(0, 10))
+            tk.Label(dialog, text=request.title, bg=PANEL, fg=TEXT,
+                     justify="left", wraplength=460, font=(FONT, 12, "bold")).pack(
+                         anchor="w", fill="x", pady=(0, 8)
+                     )
+            tk.Label(dialog, text=request.detail, bg=PANEL, fg=MUTED,
+                     justify="left", anchor="w", wraplength=460,
+                     font=(FONT, 10)).pack(anchor="w", fill="x")
+
+            buttons = tk.Frame(dialog, bg=PANEL)
+            buttons.pack(fill="x", pady=(18, 0))
+            tk.Button(
+                buttons, text="DECLINE", command=lambda: finish(False),
+                bg=PANEL_LIGHT, fg=TEXT, activebackground=PANEL_HOVER,
+                activeforeground=TEXT, relief="flat", bd=0, padx=18, pady=8,
+                font=(FONT, 9, "bold"), cursor="hand2",
+            ).pack(side="right", padx=(8, 0))
+            tk.Button(
+                buttons, text="APPROVE", command=lambda: finish(True),
+                bg=BLUE, fg="white", activebackground=CYAN,
+                activeforeground=BG, relief="flat", bd=0, padx=18, pady=8,
+                font=(FONT, 9, "bold"), cursor="hand2",
+            ).pack(side="right")
+
+            dialog.update_idletasks()
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - dialog.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_height()) // 2
+            dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+            dialog.grab_set()
+            dialog.focus_set()
+        except Exception as exc:
+            finish(False)
+            if dialog is not None:
+                try:
+                    dialog.destroy()
+                except tk.TclError:
+                    pass
+            if not self.closing_event.is_set():
+                self._add_message(
+                    "assistant",
+                    f"Confirmation dialog failed; action declined: {self._safe_error_text(exc)}",
+                )
+
+    def _resolve_confirmation(self, request: _ConfirmationRequest, approved: bool) -> None:
+        """Store the decision and release the worker waiting on its Event."""
+        if request.decision_event.is_set():
+            return
+        request.decision = approved and not self.closing_event.is_set()
+        with self.confirmation_lock:
+            self.pending_confirmation_events.discard(request.decision_event)
+        request.decision_event.set()
 
     def _build_layout(self) -> None:
         """Create the three responsive columns and their main panels."""
@@ -445,10 +602,12 @@ class OpenJarvisGUI:
         try:
             while True:
                 kind, message = self.result_queue.get_nowait()
-                if kind == "delta":
+                if kind == "confirmation" and isinstance(message, _ConfirmationRequest):
+                    self._show_confirmation_dialog(message)
+                elif kind == "delta":
                     if self.streaming_response_label is None:
                         self.streaming_response_label = self._add_message("assistant", "")
-                    self.streaming_response_text += message
+                    self.streaming_response_text += str(message)
                     self.streaming_response_label.configure(text=self.streaming_response_text)
                 elif kind == "error":
                     self._add_message("assistant", f"Request failed: {message}")
@@ -463,7 +622,11 @@ class OpenJarvisGUI:
                     self.input.focus_set()
         except queue.Empty:
             pass
-        self.root.after(100, self._process_queue)
+        if not self.closing_event.is_set():
+            try:
+                self.root.after(100, self._process_queue)
+            except tk.TclError:
+                self._on_close()
 
 
 def main() -> None:
