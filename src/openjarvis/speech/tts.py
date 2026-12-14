@@ -19,6 +19,9 @@ import asyncio
 import contextlib
 import os
 import tempfile
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -29,6 +32,10 @@ from ..platforms import PlatformAdapter, get_adapter
 
 log = get_logger("speech.tts")
 
+_PLAYBACK_JOIN_TIMEOUT_SECONDS = 0.5
+_playback_workers: dict[threading.Thread, PlatformAdapter] = {}
+_playback_workers_lock = threading.Lock()
+
 
 class Speaker(Protocol):
     name: str
@@ -36,6 +43,108 @@ class Speaker(Protocol):
     def speak(self, text: str, *, block: bool = True) -> None: ...
 
     def stop(self) -> None: ...
+
+
+class PreparedSpeaker(Protocol):
+    """Optional capability for separating speech synthesis from playback."""
+
+    def prepare(self, text: str) -> object: ...
+
+    def play_prepared(self, prepared: object, *, block: bool = True) -> None: ...
+
+    def discard_prepared(self, prepared: object) -> None: ...
+
+
+@dataclass(frozen=True)
+class _PreparedAudio:
+    text: str
+    path: Path
+
+
+@dataclass(frozen=True)
+class _FallbackPrepared:
+    text: str
+    primary_prepared: object | None = None
+    use_primary_prepared: bool = False
+    use_backup: bool = False
+
+
+def _new_audio_path(prefix: str) -> Path:
+    """Reserve a unique audio path so simultaneous speakers cannot collide."""
+    descriptor, filename = tempfile.mkstemp(prefix=prefix, suffix=".mp3")
+    try:
+        os.close(descriptor)
+    except Exception:
+        with contextlib.suppress(OSError):
+            Path(filename).unlink(missing_ok=True)
+        raise
+    return Path(filename)
+
+
+def _remove_audio_path(path: Path) -> None:
+    path.unlink(missing_ok=True)
+
+
+def _stop_audio_and_wait(platform: PlatformAdapter) -> None:
+    """Stop playback and briefly wait for its cleanup worker to finish."""
+    platform.stop_audio()
+    current = threading.current_thread()
+    with _playback_workers_lock:
+        workers = [
+            worker for worker, owner in _playback_workers.items()
+            if owner is platform and worker is not current
+        ]
+    deadline = time.monotonic() + _PLAYBACK_JOIN_TIMEOUT_SECONDS
+    for worker in workers:
+        worker.join(max(0.0, deadline - time.monotonic()))
+
+
+def _play_audio_file_and_cleanup(
+    platform: PlatformAdapter, path: Path, *, block: bool, speaker_name: str
+) -> None:
+    """Play an audio file and delete it only after the player is finished.
+
+    Platform adapters do not return a completion handle for non-blocking
+    playback. Run their blocking mode on a daemon thread instead, which lets the
+    public ``speak(block=False)`` call return promptly while the thread provides
+    a reliable completion point for cleanup.
+    """
+    if block:
+        try:
+            platform.play_audio_file(path, block=True)
+        finally:
+            _remove_audio_path(path)
+        return
+
+    def play_and_cleanup() -> None:
+        try:
+            platform.play_audio_file(path, block=True)
+        except Exception as exc:
+            log.warning("%s non-blocking playback failed: %s", speaker_name, exc)
+        finally:
+            try:
+                _remove_audio_path(path)
+            except OSError as exc:
+                log.warning("could not remove temporary %s audio %s: %s",
+                            speaker_name, path, exc)
+            finally:
+                with _playback_workers_lock:
+                    _playback_workers.pop(threading.current_thread(), None)
+
+    worker = threading.Thread(
+        target=play_and_cleanup,
+        name=f"OpenJarvis-{speaker_name}-Playback",
+        daemon=True,
+    )
+    with _playback_workers_lock:
+        _playback_workers[worker] = platform
+    try:
+        worker.start()
+    except Exception:
+        with _playback_workers_lock:
+            _playback_workers.pop(worker, None)
+        _remove_audio_path(path)
+        raise
 
 
 class NullSpeaker:
@@ -80,17 +189,41 @@ class EdgeSpeaker:
     def speak(self, text: str, *, block: bool = True) -> None:
         if not text.strip():
             return
-        path = Path(tempfile.gettempdir()) / f"openjarvis_tts_{os.getpid()}.mp3"
+        prepared = self.prepare(text)
+        try:
+            _play_audio_file_and_cleanup(
+                self.platform, prepared.path, block=block, speaker_name=self.name
+            )
+        except Exception as exc:
+            raise SpeechError(f"edge-tts playback failed: {exc}") from exc
+
+    def prepare(self, text: str) -> _PreparedAudio:
+        """Synthesize text to a unique file without starting playback."""
+        try:
+            path = _new_audio_path("openjarvis_edge_tts_")
+        except Exception as exc:
+            raise SpeechError(f"edge-tts could not allocate audio: {exc}") from exc
         try:
             asyncio.run(self._synthesize(text, path))
         except Exception as exc:
+            with contextlib.suppress(OSError):
+                _remove_audio_path(path)
             raise SpeechError(f"edge-tts failed: {exc}") from exc
+        return _PreparedAudio(text, path)
 
+    def play_prepared(self, prepared: object, *, block: bool = True) -> None:
+        if not isinstance(prepared, _PreparedAudio):
+            raise TypeError("prepared audio was not created by EdgeSpeaker")
         try:
-            self.platform.play_audio_file(path, block=block)
-        finally:
-            if block:
-                path.unlink(missing_ok=True)
+            _play_audio_file_and_cleanup(
+                self.platform, prepared.path, block=block, speaker_name=self.name
+            )
+        except Exception as exc:
+            raise SpeechError(f"edge-tts playback failed: {exc}") from exc
+
+    def discard_prepared(self, prepared: object) -> None:
+        if isinstance(prepared, _PreparedAudio):
+            _remove_audio_path(prepared.path)
 
     async def _synthesize(self, text: str, path: Path) -> None:
         communicate = self._edge.Communicate(
@@ -99,7 +232,7 @@ class EdgeSpeaker:
         await communicate.save(str(path))
 
     def stop(self) -> None:
-        self.platform.stop_audio()
+        _stop_audio_and_wait(self.platform)
 
 
 class SystemSpeaker:
@@ -171,16 +304,22 @@ class ApiSpeaker:
         except Exception as exc:
             raise SpeechError(f"{self.name} TTS failed: {exc}") from exc
 
-        path = Path(tempfile.gettempdir()) / f"openjarvis_tts_{os.getpid()}.mp3"
-        path.write_bytes(audio)
         try:
-            self.platform.play_audio_file(path, block=block)
-        finally:
-            if block:
-                path.unlink(missing_ok=True)
+            path = _new_audio_path(f"openjarvis_{self.name}_tts_")
+        except Exception as exc:
+            raise SpeechError(f"{self.name} TTS could not allocate audio: {exc}") from exc
+        try:
+            path.write_bytes(audio)
+            _play_audio_file_and_cleanup(
+                self.platform, path, block=block, speaker_name=self.name
+            )
+        except Exception as exc:
+            with contextlib.suppress(OSError):
+                _remove_audio_path(path)
+            raise SpeechError(f"{self.name} TTS playback failed: {exc}") from exc
 
     def stop(self) -> None:
-        self.platform.stop_audio()
+        _stop_audio_and_wait(self.platform)
 
 
 class FallbackSpeaker:
@@ -195,21 +334,95 @@ class FallbackSpeaker:
         self._primary = primary
         self._backup = backup
         self._failed = False
+        self._state_lock = threading.Lock()
 
     @property
     def name(self) -> str:
-        return self._backup.name if self._failed else self._primary.name
+        with self._state_lock:
+            failed = self._failed
+        return self._backup.name if failed else self._primary.name
+
+    def _mark_failed(self, exc: Exception) -> None:
+        with self._state_lock:
+            self._failed = True
+        log.warning("%s TTS failed, switching to %s: %s",
+                    self._primary.name, self._backup.name, exc)
 
     def speak(self, text: str, *, block: bool = True) -> None:
-        if not self._failed:
+        with self._state_lock:
+            failed = self._failed
+        if not failed:
             try:
                 self._primary.speak(text, block=block)
                 return
-            except SpeechError as exc:
-                log.warning("%s TTS failed, switching to %s: %s",
-                            self._primary.name, self._backup.name, exc)
-                self._failed = True
+            except Exception as exc:
+                self._mark_failed(exc)
         self._backup.speak(text, block=block)
+
+    def prepare(self, text: str) -> _FallbackPrepared:
+        """Prepare primary audio when supported, without blocking fallback state."""
+        with self._state_lock:
+            failed = self._failed
+        if failed:
+            return _FallbackPrepared(text, use_backup=True)
+
+        prepare = getattr(self._primary, "prepare", None)
+        if not callable(prepare):
+            return _FallbackPrepared(text)
+        try:
+            primary_prepared = prepare(text)
+        except Exception as exc:
+            self._mark_failed(exc)
+            return _FallbackPrepared(text, use_backup=True)
+        return _FallbackPrepared(
+            text,
+            primary_prepared=primary_prepared,
+            use_primary_prepared=True,
+        )
+
+    def play_prepared(self, prepared: object, *, block: bool = True) -> None:
+        if not isinstance(prepared, _FallbackPrepared):
+            raise TypeError("prepared audio was not created by FallbackSpeaker")
+        if prepared.use_backup:
+            self._backup.speak(prepared.text, block=block)
+            return
+        if not prepared.use_primary_prepared:
+            self.speak(prepared.text, block=block)
+            return
+
+        with self._state_lock:
+            failed = self._failed
+        if failed:
+            self._discard_for_fallback(prepared)
+            self._backup.speak(prepared.text, block=block)
+            return
+
+        play_prepared = getattr(self._primary, "play_prepared", None)
+        if not callable(play_prepared):
+            self._discard_for_fallback(prepared)
+            self.speak(prepared.text, block=block)
+            return
+        try:
+            play_prepared(prepared.primary_prepared, block=block)
+        except Exception as exc:
+            self._mark_failed(exc)
+            self._discard_for_fallback(prepared)
+            self._backup.speak(prepared.text, block=block)
+
+    def _discard_for_fallback(self, prepared: _FallbackPrepared) -> None:
+        try:
+            self.discard_prepared(prepared)
+        except Exception as exc:
+            log.warning("could not remove failed prepared audio: %s", exc)
+
+    def discard_prepared(self, prepared: object) -> None:
+        if not isinstance(prepared, _FallbackPrepared):
+            return
+        if not prepared.use_primary_prepared:
+            return
+        discard = getattr(self._primary, "discard_prepared", None)
+        if callable(discard):
+            discard(prepared.primary_prepared)
 
     def stop(self) -> None:
         self._primary.stop()

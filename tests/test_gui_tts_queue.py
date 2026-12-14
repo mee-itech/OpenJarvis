@@ -33,15 +33,88 @@ class RecordingSpeaker:
         return None
 
 
+class TrackingResultQueue(queue.Queue):
+    def __init__(self) -> None:
+        super().__init__()
+        self.speech_done_threads: list[str] = []
+
+    def put(self, item, block=True, timeout=None) -> None:  # type: ignore[no-untyped-def]
+        if isinstance(item, tuple) and item[0] == "speech_done":
+            self.speech_done_threads.append(threading.current_thread().name)
+        super().put(item, block=block, timeout=timeout)
+
+
+class PreparedRecordingSpeaker(RecordingSpeaker):
+    def __init__(self) -> None:
+        super().__init__()
+        self.prepared: list[str] = []
+        self.active_playbacks = 0
+        self.max_active_playbacks = 0
+        self.first_playing = threading.Event()
+        self.release_first = threading.Event()
+        self.second_prepared = threading.Event()
+        self.third_prepared = threading.Event()
+        self._active_lock = threading.Lock()
+
+    def prepare(self, text: str) -> str:
+        self.prepared.append(text)
+        if len(self.prepared) == 2:
+            self.second_prepared.set()
+        elif len(self.prepared) == 3:
+            self.third_prepared.set()
+        return text
+
+    def play_prepared(self, prepared: object, *, block: bool = True) -> None:
+        text = str(prepared)
+        with self._active_lock:
+            self.active_playbacks += 1
+            self.max_active_playbacks = max(
+                self.max_active_playbacks, self.active_playbacks
+            )
+        self.spoken.append(text)
+        self.call_threads.append(threading.get_ident())
+        try:
+            if text == "First.":
+                self.first_playing.set()
+                assert self.release_first.wait(timeout=2)
+        finally:
+            with self._active_lock:
+                self.active_playbacks -= 1
+
+    def discard_prepared(self, _prepared: object) -> None:
+        return None
+
+
 def build_worker(speaker: RecordingSpeaker | None = None) -> OpenJarvisGUI:
     gui = object.__new__(OpenJarvisGUI)
     gui.closing_event = threading.Event()
     gui.tts_queue = queue.Queue()
+    gui.prepared_tts_queue = queue.Queue()
+    gui.tts_lookahead = threading.Semaphore(1)
     gui.tts_queue_lock = threading.Lock()
     gui.tts_shutdown_enqueued = False
-    gui.result_queue = queue.Queue()
+    gui.pending_speech_completions = 0
+    gui.result_queue = TrackingResultQueue()
     gui.speaker = speaker
     return gui
+
+
+def start_workers(gui: OpenJarvisGUI) -> tuple[threading.Thread, threading.Thread]:
+    preparer = threading.Thread(
+        target=gui._tts_prepare_worker, name="test-tts-preparer", daemon=True
+    )
+    playback = threading.Thread(
+        target=gui._tts_worker, name="test-tts-playback", daemon=True
+    )
+    preparer.start()
+    playback.start()
+    return preparer, playback
+
+
+def join_workers(workers: tuple[threading.Thread, threading.Thread]) -> None:
+    for worker in workers:
+        worker.join(timeout=2)
+    assert all(not worker.is_alive() for worker in workers), "TTS pipeline did not stop"
 
 
 def drain_events(events: queue.Queue[tuple[str, object]]) -> list[tuple[str, object]]:
@@ -88,16 +161,63 @@ def test_streamed_complete_sentences_reach_fake_speaker_in_order():
     gui.agent = ChunkedAgent()
     gui._ask_agent("prompt")
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
-    worker.join(timeout=2)
+    workers = start_workers(gui)
+    join_workers(workers)
 
-    assert not worker.is_alive()
     assert speaker.spoken == [
         "First sentence.",
         "Second sentence!",
         "Final fragment",
     ]
+    assert len(set(speaker.call_threads)) == 1
+    assert drain_events(gui.result_queue).count(("speech_done", "")) == 1
+
+
+def test_preparer_stays_one_sentence_ahead_while_playback_is_active():
+    class ObservedSemaphore:
+        def __init__(self) -> None:
+            self._semaphore = threading.Semaphore(1)
+            self.calls = 0
+            self.third_acquire_attempted = threading.Event()
+            self._lock = threading.Lock()
+
+        def acquire(self, timeout: float | None = None) -> bool:
+            with self._lock:
+                self.calls += 1
+                if self.calls == 3:
+                    self.third_acquire_attempted.set()
+            return self._semaphore.acquire(timeout=timeout)
+
+        def release(self) -> None:
+            self._semaphore.release()
+
+    speaker = PreparedRecordingSpeaker()
+    gui = build_worker(speaker)
+    gui.tts_lookahead = ObservedSemaphore()
+    gui.speaker_error = None
+
+    class ThreeSentenceAgent:
+        def ask_streaming(self, _message: str, on_text) -> None:
+            on_text("First. Second. Third.")
+
+    gui.agent = ThreeSentenceAgent()
+    gui._ask_agent("prompt")
+    gui.tts_queue.put(_TTS_SHUTDOWN)
+    workers = start_workers(gui)
+
+    assert speaker.first_playing.wait(timeout=1)
+    assert speaker.second_prepared.wait(timeout=1)
+    assert gui.tts_lookahead.third_acquire_attempted.wait(timeout=1)
+    assert speaker.prepared == ["First.", "Second."]
+    before_release = drain_events(gui.result_queue)
+    assert ("speech_done", "") not in before_release
+
+    speaker.release_first.set()
+    assert speaker.third_prepared.wait(timeout=1)
+    join_workers(workers)
+
+    assert speaker.spoken == ["First.", "Second.", "Third."]
+    assert speaker.max_active_playbacks == 1
     assert len(set(speaker.call_threads)) == 1
     assert drain_events(gui.result_queue).count(("speech_done", "")) == 1
 
@@ -109,12 +229,8 @@ def test_tts_worker_speaks_sentences_in_order_before_completion():
     gui.tts_queue.put("Second sentence.")
     gui.tts_queue.put(_TTS_REQUEST_DONE)
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-
-    worker.start()
-    worker.join(timeout=2)
-
-    assert not worker.is_alive(), "TTS worker did not process its shutdown marker"
+    workers = start_workers(gui)
+    join_workers(workers)
     assert speaker.spoken == ["First sentence.", "Second sentence."]
     assert gui.result_queue.get(timeout=1) == ("speaking", "")
     assert gui.result_queue.get(timeout=1) == ("speaking", "")
@@ -127,12 +243,8 @@ def test_no_speaker_still_reports_one_completion_per_request():
     gui.tts_queue.put(_TTS_REQUEST_DONE)
     gui.tts_queue.put(_TTS_REQUEST_DONE)
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-
-    worker.start()
-    worker.join(timeout=2)
-
-    assert not worker.is_alive()
+    workers = start_workers(gui)
+    join_workers(workers)
     events = drain_events(gui.result_queue)
     assert events.count(("speech_done", "")) == 2
 
@@ -151,12 +263,8 @@ def test_tts_failure_does_not_block_a_later_request():
     gui.tts_queue.put("This succeeds.")
     gui.tts_queue.put(_TTS_REQUEST_DONE)
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-
-    worker.start()
-    worker.join(timeout=2)
-
-    assert not worker.is_alive()
+    workers = start_workers(gui)
+    join_workers(workers)
     assert speaker.spoken == ["This fails.", "This succeeds."]
     events = drain_events(gui.result_queue)
     assert events.count(("speech_done", "")) == 2
@@ -199,10 +307,8 @@ def test_failed_agent_request_still_completes_and_restores_ui_state():
 
     gui._ask_agent("trigger failure")
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
-    worker.join(timeout=2)
-    assert not worker.is_alive()
+    workers = start_workers(gui)
+    join_workers(workers)
 
     gui._process_queue()
 
@@ -250,10 +356,8 @@ def test_request_completes_when_speaker_is_unavailable():
 
     gui._ask_agent("text only")
     gui.tts_queue.put(_TTS_SHUTDOWN)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
-    worker.join(timeout=2)
-    assert not worker.is_alive()
+    workers = start_workers(gui)
+    join_workers(workers)
 
     gui._process_queue()
 
@@ -279,6 +383,7 @@ def test_shutdown_racing_request_completion_reports_speech_done_once():
 
     gui.agent = PausedAgent()
     gui.speaker_error = None
+    gui.pending_speech_completions = 1
     request_thread = threading.Thread(
         target=gui._ask_agent, args=("prompt",), daemon=True
     )
@@ -287,15 +392,14 @@ def test_shutdown_racing_request_completion_reports_speech_done_once():
 
     gui._release_confirmation_waiters()
     finish_stream.set()
+    workers = start_workers(gui)
     request_thread.join(timeout=2)
     assert not request_thread.is_alive()
 
-    speech_thread = threading.Thread(target=gui._tts_worker, daemon=True)
-    speech_thread.start()
-    speech_thread.join(timeout=2)
-    assert not speech_thread.is_alive()
+    join_workers(workers)
     events = drain_events(gui.result_queue)
     assert events.count(("speech_done", "")) == 1
+    assert gui.result_queue.speech_done_threads == ["test-tts-playback"]
 
 
 def test_shutdown_discards_pending_speech_but_preserves_completion_marker():
@@ -307,28 +411,38 @@ def test_shutdown_discards_pending_speech_but_preserves_completion_marker():
     gui.tts_queue.put(_TTS_REQUEST_DONE)
 
     gui._release_confirmation_waiters()
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
-    worker.join(timeout=2)
+    workers = start_workers(gui)
+    join_workers(workers)
 
-    assert not worker.is_alive()
     assert speaker.spoken == []
     assert drain_events(gui.result_queue).count(("speech_done", "")) == 1
 
 
 def test_shutdown_during_playback_stops_audio_without_waiting_in_tk_thread():
-    class InterruptibleSpeaker(RecordingSpeaker):
+    class InterruptibleSpeaker(PreparedRecordingSpeaker):
         def __init__(self) -> None:
             super().__init__()
-            self.speaking = threading.Event()
             self.stopped = threading.Event()
             self.stop_thread_id: int | None = None
+            self.second_prepared = threading.Event()
+            self.discarded: list[str] = []
 
-        def speak(self, text: str, *, block: bool = True) -> None:
+        def prepare(self, text: str) -> str:
+            self.prepared.append(text)
+            if text == "Second.":
+                self.second_prepared.set()
+            return text
+
+        def play_prepared(self, prepared: object, *, block: bool = True) -> None:
+            text = str(prepared)
             self.spoken.append(text)
             self.call_threads.append(threading.get_ident())
-            self.speaking.set()
-            assert self.stopped.wait(timeout=2), "stop() did not release fake playback"
+            if text == "First.":
+                self.first_playing.set()
+                assert self.stopped.wait(timeout=2), "stop() did not release fake playback"
+
+        def discard_prepared(self, prepared: object) -> None:
+            self.discarded.append(str(prepared))
 
         def stop(self) -> None:
             self.stop_thread_id = threading.get_ident()
@@ -338,20 +452,41 @@ def test_shutdown_during_playback_stops_audio_without_waiting_in_tk_thread():
     gui = build_worker(speaker)
     gui.pending_confirmation_events = set()
     gui.confirmation_lock = threading.Lock()
-    gui.tts_queue.put("Currently playing.")
+    gui.tts_queue.put("First.")
+    gui.tts_queue.put("Second.")
+    gui.tts_queue.put("Third.")
     gui.tts_queue.put(_TTS_REQUEST_DONE)
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
-    assert speaker.speaking.wait(timeout=1)
+    class ObservedSemaphore:
+        def __init__(self) -> None:
+            self._semaphore = threading.Semaphore(1)
+            self.calls = 0
+            self.third_attempt = threading.Event()
+            self._lock = threading.Lock()
+
+        def acquire(self, timeout: float | None = None) -> bool:
+            with self._lock:
+                self.calls += 1
+                if self.calls == 3:
+                    self.third_attempt.set()
+            return self._semaphore.acquire(timeout=timeout)
+
+        def release(self) -> None:
+            self._semaphore.release()
+
+    gui.tts_lookahead = ObservedSemaphore()
+    workers = start_workers(gui)
+    assert speaker.first_playing.wait(timeout=1)
+    assert speaker.second_prepared.wait(timeout=1)
+    assert gui.tts_lookahead.third_attempt.wait(timeout=1)
 
     # This synchronous call must arrange stop() elsewhere; the fake stop is
     # synchronized by Events and is never invoked on the calling thread.
     gui._release_confirmation_waiters()
-    worker.join(timeout=2)
+    join_workers(workers)
 
-    assert not worker.is_alive()
     assert speaker.stop_thread_id is not None
     assert speaker.stop_thread_id != threading.get_ident()
+    assert speaker.discarded == ["First.", "Second."]
     assert drain_events(gui.result_queue).count(("speech_done", "")) == 1
 
 
@@ -372,13 +507,11 @@ def test_shutdown_releases_idle_tts_worker():
     gui = build_worker(speaker)
     gui.pending_confirmation_events = set()
     gui.confirmation_lock = threading.Lock()
-    worker = threading.Thread(target=gui._tts_worker, daemon=True)
-    worker.start()
+    workers = start_workers(gui)
 
     gui._release_confirmation_waiters()
-    worker.join(timeout=2)
+    join_workers(workers)
 
-    assert not worker.is_alive(), "TTS worker remained blocked after shutdown"
     assert gui.closing_event.is_set()
     assert gui.tts_shutdown_enqueued
     assert speaker.stop_started.wait(timeout=1)

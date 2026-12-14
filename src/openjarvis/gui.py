@@ -83,6 +83,16 @@ class _ConfirmationRequest:
     decision: bool = False
 
 
+@dataclass
+class _PreparedTTSJob:
+    """One ordered sentence and its optional pre-synthesized audio payload."""
+
+    text: str
+    prepared: object | None = None
+    uses_prepared_audio: bool = False
+    error: Exception | None = None
+
+
 class OpenJarvisGUI:
     """Build and manage the OpenJarvis desktop chat."""
 
@@ -95,8 +105,11 @@ class OpenJarvisGUI:
         self.active_nav = "Chat"
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self.tts_queue: queue.Queue[object] = queue.Queue()
+        self.prepared_tts_queue: queue.Queue[object] = queue.Queue()
+        self.tts_lookahead = threading.Semaphore(1)
         self.tts_queue_lock = threading.Lock()
         self.tts_shutdown_enqueued = False
+        self.pending_speech_completions = 0
         self.pending_confirmation_events: set[threading.Event] = set()
         self.confirmation_lock = threading.Lock()
         self.closing_event = threading.Event()
@@ -146,11 +159,17 @@ class OpenJarvisGUI:
             "Systems online. Send a message to start a conversation with OpenJarvis.",
             "JARVIS  /  READY",
         )
+        self.tts_prepare_worker = threading.Thread(
+            target=self._tts_prepare_worker,
+            name="OpenJarvis-TTS-Prepare",
+            daemon=True,
+        )
         self.tts_worker = threading.Thread(
             target=self._tts_worker,
             name="OpenJarvis-TTS",
             daemon=True,
         )
+        self.tts_prepare_worker.start()
         self.tts_worker.start()
         self.root.after(100, self._process_queue)
 
@@ -590,6 +609,8 @@ class OpenJarvisGUI:
         self.processing = True
         self.agent_request_done = False
         self.speech_request_done = False
+        with self.tts_queue_lock:
+            self.pending_speech_completions += 1
         self.send_button.configure(state=tk.DISABLED, text="WORKING...")
         worker = threading.Thread(target=self._ask_agent, args=(message,), daemon=True)
         worker.start()
@@ -627,10 +648,7 @@ class OpenJarvisGUI:
         elif succeeded and not speaker_available:
             detail = self.speaker_error or "The configured speaker is unavailable."
             self.result_queue.put(("tts_error", detail))
-        if not self._enqueue_tts_item(_TTS_REQUEST_DONE):
-            # Shutdown may have closed the queue before the request could append
-            # its marker. In that case, the worker will not report completion.
-            self.result_queue.put(("speech_done", ""))
+        self._enqueue_tts_item(_TTS_REQUEST_DONE)
         self.result_queue.put(("agent_done", ""))
 
     def _enqueue_tts_item(self, item: object) -> bool:
@@ -641,37 +659,112 @@ class OpenJarvisGUI:
             self.tts_queue.put_nowait(item)
             return True
 
-    def _tts_worker(self) -> None:
-        """Speak queued sentences serially and report status through the UI queue."""
-        speech_failed = False
+    def _tts_prepare_worker(self) -> None:
+        """Synthesize at most one sentence ahead and forward jobs in order."""
         while True:
             try:
                 item = self.tts_queue.get(timeout=0.1)
             except queue.Empty:
-                # _release_confirmation_waiters() always installs the sentinel.
-                # Keep waiting for it rather than racing the queue drain.
                 continue
 
             if item is _TTS_SHUTDOWN:
+                self.prepared_tts_queue.put(_TTS_SHUTDOWN)
                 return
             if item is _TTS_REQUEST_DONE:
-                self.result_queue.put(("speech_done", ""))
-                speech_failed = False
-                continue
-            if self.closing_event.is_set():
+                self.prepared_tts_queue.put(_TTS_REQUEST_DONE)
                 continue
             if not isinstance(item, str) or not item.strip():
                 continue
-            if self.speaker is None or speech_failed or self.closing_event.is_set():
+
+            acquired = False
+            while not self.closing_event.is_set():
+                if self.tts_lookahead.acquire(timeout=0.1):
+                    acquired = True
+                    break
+            if not acquired or self.closing_event.is_set():
+                continue
+
+            job = _PreparedTTSJob(item)
+            prepare = getattr(self.speaker, "prepare", None)
+            play_prepared = getattr(self.speaker, "play_prepared", None)
+            if callable(prepare) and callable(play_prepared):
+                job.uses_prepared_audio = True
+                try:
+                    job.prepared = prepare(item)
+                except Exception as exc:
+                    job.error = exc
+
+            with self.tts_queue_lock:
+                shutting_down = self.closing_event.is_set()
+                if not shutting_down:
+                    self.prepared_tts_queue.put(job)
+            if shutting_down:
+                self._discard_tts_job(job)
+
+    def _discard_tts_job(self, job: _PreparedTTSJob) -> None:
+        """Release prepared audio without starting playback."""
+        if not job.uses_prepared_audio or job.prepared is None:
+            return
+        discard = getattr(self.speaker, "discard_prepared", None)
+        if callable(discard):
+            try:
+                discard(job.prepared)
+            except Exception as exc:
+                if not self.closing_event.is_set():
+                    self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+
+    def _tts_worker(self) -> None:
+        """Play prepared jobs sequentially and preserve request completion order."""
+        speech_failed = False
+        while True:
+            item = self.prepared_tts_queue.get()
+            if item is _TTS_SHUTDOWN:
+                if self.closing_event.is_set():
+                    with self.tts_queue_lock:
+                        pending = self.pending_speech_completions
+                        self.pending_speech_completions = 0
+                    for _ in range(pending):
+                        self.result_queue.put(("speech_done", ""))
+                return
+            if item is _TTS_REQUEST_DONE:
+                with self.tts_queue_lock:
+                    if self.pending_speech_completions:
+                        self.pending_speech_completions -= 1
+                    self.result_queue.put(("speech_done", ""))
+                speech_failed = False
+                continue
+            if not isinstance(item, _PreparedTTSJob):
+                continue
+
+            # Taking the current job authorizes preparation of one next job
+            # while this one is being played.
+            self.tts_lookahead.release()
+            if self.closing_event.is_set() or speech_failed:
+                self._discard_tts_job(item)
+                continue
+            if item.error is not None:
+                speech_failed = True
+                self.result_queue.put(
+                    ("tts_error", self._safe_error_text(item.error))
+                )
+                continue
+            if self.speaker is None:
                 continue
 
             self.result_queue.put(("speaking", ""))
             try:
-                self.speaker.speak(item, block=True)
+                if item.uses_prepared_audio:
+                    self.speaker.play_prepared(item.prepared, block=True)
+                else:
+                    self.speaker.speak(item.text, block=True)
             except Exception as exc:
                 speech_failed = True
                 if not self.closing_event.is_set():
-                    self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+                    self.result_queue.put(
+                        ("tts_error", self._safe_error_text(exc))
+                    )
+            finally:
+                self._discard_tts_job(item)
 
     def _finish_request_if_ready(self) -> None:
         """Re-enable chat only after both model streaming and queued speech finish."""
