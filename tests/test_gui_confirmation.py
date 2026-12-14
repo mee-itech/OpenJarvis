@@ -109,6 +109,10 @@ def test_shutdown_releases_waiting_confirmation(confirmer_harness):
     gui.pending_confirmation_events = pending
     gui.confirmation_lock = lock
     gui.closing_event = closing
+    gui.tts_queue = queue.Queue()
+    gui.tts_queue_lock = threading.Lock()
+    gui.tts_shutdown_enqueued = False
+    gui.speaker = None
     gui._release_confirmation_waiters()
 
     worker.join(timeout=2)

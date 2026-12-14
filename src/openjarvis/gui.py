@@ -1,7 +1,7 @@
 """Tkinter desktop interface for OpenJarvis with text chat and speech output.
 
 Run from the repository root with ``python -m openjarvis.gui``. This module is
-deliberately separate from the CLI and does not implement microphone input or TTS.
+deliberately separate from the CLI and supports text chat and queued TTS output.
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ MUTED = "#849bb3"
 GREEN = "#52e0b1"
 LINE = "#17314a"
 FONT = "Segoe UI"
+_TTS_REQUEST_DONE = object()
+_TTS_SHUTDOWN = object()
 
 
 class _GuiConfirmer:
@@ -92,12 +94,17 @@ class OpenJarvisGUI:
         self.root.configure(bg=BG)
         self.active_nav = "Chat"
         self.result_queue: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.tts_queue: queue.Queue[object] = queue.Queue()
+        self.tts_queue_lock = threading.Lock()
+        self.tts_shutdown_enqueued = False
         self.pending_confirmation_events: set[threading.Event] = set()
         self.confirmation_lock = threading.Lock()
         self.closing_event = threading.Event()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Destroy>", self._on_root_destroyed, add="+")
         self.processing = False
+        self.agent_request_done = False
+        self.speech_request_done = False
         self.agent: Agent | None = None
         self.agent_error: str | None = None
         self.speaker = None
@@ -139,6 +146,12 @@ class OpenJarvisGUI:
             "Systems online. Send a message to start a conversation with OpenJarvis.",
             "JARVIS  /  READY",
         )
+        self.tts_worker = threading.Thread(
+            target=self._tts_worker,
+            name="OpenJarvis-TTS",
+            daemon=True,
+        )
+        self.tts_worker.start()
         self.root.after(100, self._process_queue)
 
     @staticmethod
@@ -164,7 +177,7 @@ class OpenJarvisGUI:
             self._release_confirmation_waiters()
 
     def _release_confirmation_waiters(self) -> None:
-        """Mark shutdown and wake every worker waiting for a tool decision."""
+        """Mark shutdown, wake confirmation waiters, and stop the TTS consumer."""
         if self.closing_event.is_set():
             return
         self.closing_event.set()
@@ -172,6 +185,34 @@ class OpenJarvisGUI:
             pending = tuple(self.pending_confirmation_events)
         for decision_event in pending:
             decision_event.set()
+        with self.tts_queue_lock:
+            if not self.tts_shutdown_enqueued:
+                completion_markers = 0
+                while True:
+                    try:
+                        item = self.tts_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is _TTS_REQUEST_DONE:
+                        completion_markers += 1
+                for _ in range(completion_markers):
+                    self.tts_queue.put_nowait(_TTS_REQUEST_DONE)
+                self.tts_queue.put_nowait(_TTS_SHUTDOWN)
+                self.tts_shutdown_enqueued = True
+        if self.speaker is not None:
+            threading.Thread(
+                target=self._stop_speaker_safely,
+                name="OpenJarvis-TTS-Stop",
+                daemon=True,
+            ).start()
+
+    def _stop_speaker_safely(self) -> None:
+        """Attempt to stop current audio outside Tk's main thread."""
+        try:
+            if self.speaker is not None:
+                self.speaker.stop()
+        except Exception:
+            pass
 
     def _show_confirmation_dialog(self, request: _ConfirmationRequest) -> None:
         """Present an explicit approve/decline dialog on Tk's main thread."""
@@ -547,20 +588,21 @@ class OpenJarvisGUI:
         self.streaming_response_text = ""
         self.streaming_response_label = None
         self.processing = True
+        self.agent_request_done = False
+        self.speech_request_done = False
         self.send_button.configure(state=tk.DISABLED, text="WORKING...")
         worker = threading.Thread(target=self._ask_agent, args=(message,), daemon=True)
         worker.start()
 
     def _ask_agent(self, message: str) -> None:
-        """Stream Agent text and speak complete sentences without touching Tk widgets."""
+        """Stream text and queue complete sentences for the dedicated TTS worker."""
         speech_buffer = ""
-        speech_failed = False
         speaker_available = self.speaker is not None
 
         def on_text(delta: str) -> None:
-            nonlocal speech_buffer, speech_failed
+            nonlocal speech_buffer
             self.result_queue.put(("delta", delta))
-            if self.speaker is None or speech_failed:
+            if self.speaker is None or self.closing_event.is_set():
                 return
 
             speech_buffer += delta
@@ -570,13 +612,7 @@ class OpenJarvisGUI:
                 sentence = sentence.strip()
                 if not sentence:
                     continue
-                self.result_queue.put(("speaking", ""))
-                try:
-                    self.speaker.speak(sentence, block=True)
-                except Exception as exc:
-                    speech_failed = True
-                    self.result_queue.put(("tts_error", self._safe_error_text(exc)))
-                    break
+                self._enqueue_tts_item(sentence)
 
         succeeded = False
         try:
@@ -586,16 +622,65 @@ class OpenJarvisGUI:
             succeeded = True
         except Exception as exc:
             self.result_queue.put(("error", self._safe_error_text(exc)))
-        if succeeded and self.speaker is not None and not speech_failed and speech_buffer.strip():
-            self.result_queue.put(("speaking", ""))
-            try:
-                self.speaker.speak(speech_buffer.strip(), block=True)
-            except Exception as exc:
-                self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+        if succeeded and speaker_available and speech_buffer.strip():
+            self._enqueue_tts_item(speech_buffer.strip())
         elif succeeded and not speaker_available:
             detail = self.speaker_error or "The configured speaker is unavailable."
             self.result_queue.put(("tts_error", detail))
-        self.result_queue.put(("done", ""))
+        if not self._enqueue_tts_item(_TTS_REQUEST_DONE):
+            # Shutdown may have closed the queue before the request could append
+            # its marker. In that case, the worker will not report completion.
+            self.result_queue.put(("speech_done", ""))
+        self.result_queue.put(("agent_done", ""))
+
+    def _enqueue_tts_item(self, item: object) -> bool:
+        """Queue speech while coordinating safely with application shutdown."""
+        with self.tts_queue_lock:
+            if self.closing_event.is_set() or self.tts_shutdown_enqueued:
+                return False
+            self.tts_queue.put_nowait(item)
+            return True
+
+    def _tts_worker(self) -> None:
+        """Speak queued sentences serially and report status through the UI queue."""
+        speech_failed = False
+        while True:
+            try:
+                item = self.tts_queue.get(timeout=0.1)
+            except queue.Empty:
+                # _release_confirmation_waiters() always installs the sentinel.
+                # Keep waiting for it rather than racing the queue drain.
+                continue
+
+            if item is _TTS_SHUTDOWN:
+                return
+            if item is _TTS_REQUEST_DONE:
+                self.result_queue.put(("speech_done", ""))
+                speech_failed = False
+                continue
+            if self.closing_event.is_set():
+                continue
+            if not isinstance(item, str) or not item.strip():
+                continue
+            if self.speaker is None or speech_failed or self.closing_event.is_set():
+                continue
+
+            self.result_queue.put(("speaking", ""))
+            try:
+                self.speaker.speak(item, block=True)
+            except Exception as exc:
+                speech_failed = True
+                if not self.closing_event.is_set():
+                    self.result_queue.put(("tts_error", self._safe_error_text(exc)))
+
+    def _finish_request_if_ready(self) -> None:
+        """Re-enable chat only after both model streaming and queued speech finish."""
+        if not (self.agent_request_done and self.speech_request_done):
+            return
+        self.audio_status_label.configure(text="IDLE", fg=MUTED)
+        self.processing = False
+        self.send_button.configure(state=tk.NORMAL, text="SEND  ➤")
+        self.input.focus_set()
 
     def _process_queue(self) -> None:
         """Apply worker results on Tk's main thread and continue polling the queue."""
@@ -615,11 +700,12 @@ class OpenJarvisGUI:
                     self.audio_status_label.configure(text="SPEAKING", fg=CYAN)
                 elif kind == "tts_error":
                     self._add_message("assistant", f"Speech failed: {message}")
-                elif kind == "done":
-                    self.audio_status_label.configure(text="IDLE", fg=MUTED)
-                    self.processing = False
-                    self.send_button.configure(state=tk.NORMAL, text="SEND  ➤")
-                    self.input.focus_set()
+                elif kind == "agent_done":
+                    self.agent_request_done = True
+                    self._finish_request_if_ready()
+                elif kind == "speech_done":
+                    self.speech_request_done = True
+                    self._finish_request_if_ready()
         except queue.Empty:
             pass
         if not self.closing_event.is_set():
