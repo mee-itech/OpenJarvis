@@ -64,9 +64,10 @@ def default_registry() -> ToolRegistry:
     from .apps import APP_TOOLS
     from .browser import BROWSER_TOOLS
     from .filesystem import FILESYSTEM_TOOLS
+    from .memory import MEMORY_TOOLS
     from .search import SEARCH_TOOLS
     from .windows_ctl import WINDOW_TOOLS
 
     return ToolRegistry(
-        [*FILESYSTEM_TOOLS, *SEARCH_TOOLS, *APP_TOOLS, *WINDOW_TOOLS, *BROWSER_TOOLS]
+        [*FILESYSTEM_TOOLS, *SEARCH_TOOLS, *APP_TOOLS, *WINDOW_TOOLS, *BROWSER_TOOLS, *MEMORY_TOOLS]
     )

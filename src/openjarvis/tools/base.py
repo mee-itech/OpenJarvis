@@ -64,6 +64,11 @@ class ToolContext:
     cwd: str = ""
     recent_paths: list[str] = field(default_factory=list)
     speak: Any = None  # Callable[[str], None] | None - for tools that narrate progress
+    memory_store: Any = None
+    memory_save_allowed: bool = False
+    memory_update_allowed: bool = False
+    memory_delete_allowed: bool = False
+    untrusted_web_content: bool = False
 
     def remember_path(self, path: str) -> None:
         if path in self.recent_paths:

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from email.message import Message
 
 import pytest
 
 from openjarvis.errors import SafetyError, ToolError
 from openjarvis.tools.apps import LaunchApplication, resolve_app
-from openjarvis.tools.browser import OpenUrl, WebSearch, normalise_url
+from openjarvis.tools import browser
+from openjarvis.tools.browser import OpenUrl, ReadWebpage, WebSearch, normalise_url
 from openjarvis.tools.filesystem import (
     CopyItem,
     CreateFolder,
@@ -306,6 +309,303 @@ def test_open_url_reaches_the_browser(ctx, platform):
     assert platform.opened_urls == ["https://github.com"]
 
 
-def test_web_search_encodes_the_query(ctx, platform):
-    run(WebSearch(), ctx, query="python type hints")
-    assert "python+type+hints" in platform.opened_urls[0]
+def test_web_search_encodes_query_in_retrieval_request(ctx, platform, monkeypatch):
+    mock_public_http(
+        monkeypatch,
+        [
+            FakeHTTPResponse(
+                b'<div class="MjjYud"><a href="https://docs.example/">'
+                b"<h3>Docs</h3></a></div>"
+            )
+        ],
+    )
+
+    result = run(WebSearch(), ctx, query="python type hints")
+
+    assert "python+type+hints" in FakeHTTPConnection.requests[0][1]
+    assert platform.opened_urls == []
+    assert result.data["results"][0]["title"] == "Docs"
+
+
+class FakeHTTPResponse:
+    def __init__(self, body: bytes = b"", *, status: int = 200, headers: dict[str, str] | None = None):
+        self.status = status
+        self._body = body
+        self._offset = 0
+        self.headers = Message()
+        for key, value in (headers or {"Content-Type": "text/html; charset=utf-8"}).items():
+            self.headers[key] = value
+
+    def getheader(self, name: str, default=None):
+        return self.headers.get(name, default)
+
+    def read1(self, amount: int) -> bytes:
+        part = self._body[self._offset : self._offset + amount]
+        self._offset += len(part)
+        return part
+
+
+class FakeSocket:
+    def settimeout(self, _timeout: float) -> None:
+        return None
+
+    def shutdown(self, _how: int) -> None:
+        return None
+
+
+class FakeHTTPConnection:
+    responses: list[FakeHTTPResponse] = []
+    requests: list[tuple[str, str, dict[str, str]]] = []
+    created = 0
+
+    def __init__(self, host: str, port: int, _addresses: list[str], _timeout: float) -> None:
+        type(self).created += 1
+        self.host = host
+        self.port = port
+        self.sock = FakeSocket()
+        self.closed = threading.Event()
+
+    def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+        type(self).requests.append((method, path, headers))
+
+    def getresponse(self) -> FakeHTTPResponse:
+        return type(self).responses.pop(0)
+
+    def close(self) -> None:
+        self.closed.set()
+
+
+def mock_public_http(monkeypatch, responses: list[FakeHTTPResponse]) -> None:
+    FakeHTTPConnection.responses = list(responses)
+    FakeHTTPConnection.requests = []
+    FakeHTTPConnection.created = 0
+    monkeypatch.setattr(
+        browser,
+        "_resolve_with_timeout",
+        lambda _host, _port, _timeout: [(0, 1, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr(browser, "_PinnedHTTPConnection", FakeHTTPConnection)
+    monkeypatch.setattr(browser, "_PinnedHTTPSConnection", FakeHTTPConnection)
+
+
+def test_web_search_returns_bounded_result_titles_snippets_and_urls(ctx, monkeypatch):
+    ctx.settings.tools.search_engine = "https://search.example/?q={query}"
+    mock_public_http(
+        monkeypatch,
+        [
+            FakeHTTPResponse(
+                b'<div id="search"><div class="MjjYud">'
+                b'<div class="yuRUbf"><a href="https://docs.example/one">'
+                b"<h3>One result</h3></a></div>"
+                b'<div class="VwiC3b">Useful first summary</div></div>'
+                b'<div class="MjjYud"><div class="yuRUbf">'
+                b'<a href="https://docs.example/two"><h3>Second result</h3></a></div>'
+                b'<div class="VwiC3b">Useful second summary</div></div></div>'
+            )
+        ],
+    )
+
+    result = run(WebSearch(), ctx, query="python type hints")
+
+    assert result.ok
+    assert result.data["untrusted"] is True
+    assert result.data["results"] == [
+        {
+            "title": "One result",
+            "url": "https://docs.example/one",
+            "snippet": "Useful first summary",
+        },
+        {
+            "title": "Second result",
+            "url": "https://docs.example/two",
+            "snippet": "Useful second summary",
+        },
+    ]
+    assert "python+type+hints" in FakeHTTPConnection.requests[0][1]
+
+
+def test_web_search_skips_navigation_ads_consent_and_duplicates_without_mixing_snippets(
+    ctx, monkeypatch
+):
+    ctx.settings.tools.search_engine = "https://search.example/?q={query}"
+    mock_public_http(
+        monkeypatch,
+        [
+            FakeHTTPResponse(
+                b'<nav><a href="https://nav.example/">Navigation link</a></nav>'
+                b'<div class="MjjYud"><a href="https://search.example/own">'
+                b'<h3>Internal link</h3></a><div class="VwiC3b">Wrong internal snippet</div></div>'
+                b'<div class="MjjYud"><a href="https://docs.example/one">'
+                b'<h3>First result</h3></a><div class="VwiC3b">First snippet</div></div>'
+                b'<div class="MjjYud"><a href="https://docs.example/one">'
+                b'<h3>Duplicate result</h3></a><div class="VwiC3b">Duplicate snippet</div></div>'
+                b'<div class="MjjYud"><a href="https://docs.example/two">'
+                b'<h3>Second result</h3></a><div class="VwiC3b">Second snippet</div></div>'
+                b'<div class="MjjYud sponsored"><a href="https://ads.example/">'
+                b'<h3>Sponsored result</h3></a></div>'
+                b'<div id="cookie-consent"><a href="https://consent.example/">Consent</a></div>'
+                b'<div id="captcha-form"><a href="https://captcha.example/">Captcha</a></div>'
+            )
+        ],
+    )
+
+    result = run(WebSearch(), ctx, query="research topic")
+
+    assert result.data["results"] == [
+        {
+            "title": "First result",
+            "url": "https://docs.example/one",
+            "snippet": "First snippet",
+        },
+        {
+            "title": "Second result",
+            "url": "https://docs.example/two",
+            "snippet": "Second snippet",
+        },
+    ]
+
+
+def test_web_search_reports_unrecognized_markup_as_extraction_failure(ctx, monkeypatch):
+    mock_public_http(
+        monkeypatch,
+        [FakeHTTPResponse(b'<nav><a href="https://noise.example/">Noise</a></nav>')],
+    )
+
+    with pytest.raises(ToolError, match="could not be extracted.*unrecognized"):
+        run(WebSearch(), ctx, query="research topic")
+
+
+def test_web_search_reports_consent_or_captcha_block(ctx, monkeypatch):
+    mock_public_http(
+        monkeypatch,
+        [FakeHTTPResponse(b'<div id="captcha-form"><a href="https://captcha.example/">Continue</a></div>')],
+    )
+
+    with pytest.raises(ToolError, match="blocked by a consent or CAPTCHA"):
+        run(WebSearch(), ctx, query="research topic")
+
+
+def test_read_webpage_extracts_visible_text_and_marks_it_untrusted(ctx, monkeypatch):
+    mock_public_http(
+        monkeypatch,
+        [
+            FakeHTTPResponse(
+                b"<nav>Navigation text</nav><main><h1>Research title</h1>"
+                b"<p>Readable page content.</p><script>ignore this secret</script>"
+                b"<p hidden>Hidden content.</p></main>"
+            )
+        ],
+    )
+
+    result = run(ReadWebpage(), ctx, url="https://docs.example/research")
+
+    assert result.ok
+    assert result.data["untrusted"] is True
+    assert result.data["text"] == "Research title\nReadable page content."
+    assert "Navigation" not in result.data["text"]
+    assert "ignore this secret" not in result.data["text"]
+    assert result.data["url"] == "https://docs.example/research"
+
+
+def test_hidden_blocks_do_not_consume_text_budget_before_visible_content(ctx, monkeypatch):
+    monkeypatch.setattr(browser, "_MAX_PAGE_CHARS", 64)
+    hidden_blocks = b'<div hidden><p>hidden words</p></div>' * 30
+    mock_public_http(
+        monkeypatch,
+        [FakeHTTPResponse(hidden_blocks + b"<main><p>Visible result text.</p></main>")],
+    )
+
+    result = run(ReadWebpage(), ctx, url="https://docs.example/page")
+
+    assert result.data["text"] == "Visible result text."
+    assert result.data["truncated"] is False
+
+
+def test_web_fetch_revalidates_redirect_target_before_connecting(monkeypatch):
+    mock_public_http(
+        monkeypatch,
+        [FakeHTTPResponse(status=302, headers={"Location": "http://127.0.0.1/private"})],
+    )
+
+    with pytest.raises(ToolError, match="private network"):
+        browser._fetch_http("https://search.example/")
+
+    assert FakeHTTPConnection.created == 1
+
+
+def test_web_fetch_rejects_dns_answers_that_include_private_addresses(monkeypatch):
+    monkeypatch.setattr(
+        browser,
+        "_resolve_with_timeout",
+        lambda *_args: [
+            (0, 1, 6, "", ("93.184.216.34", 443)),
+            (0, 1, 6, "", ("10.0.0.4", 443)),
+        ],
+    )
+    FakeHTTPConnection.created = 0
+    monkeypatch.setattr(browser, "_PinnedHTTPSConnection", FakeHTTPConnection)
+
+    with pytest.raises(ToolError, match="private network"):
+        browser._fetch_http("https://mixed.example/")
+
+    assert FakeHTTPConnection.created == 0
+
+
+def test_web_fetch_enforces_response_size_limit(monkeypatch):
+    monkeypatch.setattr(browser, "_MAX_RESPONSE_BYTES", 8)
+    mock_public_http(
+        monkeypatch,
+        [FakeHTTPResponse(b"123456789", headers={"Content-Length": "9"})],
+    )
+
+    with pytest.raises(ToolError, match="larger than the allowed limit"):
+        browser._fetch_http("https://docs.example/large")
+
+
+def test_web_fetch_request_timeout_closes_the_active_connection(monkeypatch):
+    class BlockingConnection(FakeHTTPConnection):
+        def request(self, method: str, path: str, headers: dict[str, str]) -> None:
+            super().request(method, path, headers)
+            assert self.closed.wait(timeout=1), "request timer did not close the connection"
+
+    monkeypatch.setattr(browser, "_REQUEST_TIMEOUT_S", 0.03)
+    mock_public_http(monkeypatch, [FakeHTTPResponse()])
+    monkeypatch.setattr(browser, "_PinnedHTTPSConnection", BlockingConnection)
+
+    with pytest.raises(ToolError, match="timed out"):
+        browser._fetch_http("https://slow.example/")
+
+
+def test_web_fetch_bounds_dns_lookup_time(monkeypatch):
+    lookup_started = threading.Event()
+    release_lookup = threading.Event()
+
+    def slow_getaddrinfo(*_args, **_kwargs):
+        lookup_started.set()
+        release_lookup.wait(timeout=2)
+        return [(0, 1, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(browser.socket, "getaddrinfo", slow_getaddrinfo)
+    try:
+        with pytest.raises(ToolError, match="hostname lookup timed out"):
+            browser._validate_public_url("https://slow.example/", dns_timeout=0.02)
+        assert lookup_started.is_set()
+    finally:
+        release_lookup.set()
+
+
+def test_web_fetch_errors_do_not_echo_sensitive_url_queries(monkeypatch, caplog):
+    secret = "private-query-token-9381"
+
+    class FailingConnection(FakeHTTPConnection):
+        def request(self, _method: str, _path: str, _headers: dict[str, str]) -> None:
+            raise OSError(f"failed request for https://docs.example/?token={secret}")
+
+    mock_public_http(monkeypatch, [])
+    monkeypatch.setattr(browser, "_PinnedHTTPSConnection", FailingConnection)
+
+    with pytest.raises(ToolError) as error:
+        browser._fetch_http(f"https://docs.example/?token={secret}")
+
+    assert secret not in str(error.value)
+    assert secret not in caplog.text

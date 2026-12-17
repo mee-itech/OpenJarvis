@@ -11,8 +11,10 @@ import queue
 import re
 import threading
 import tkinter as tk
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from tkinter import messagebox, simpledialog
 
 from .agent.loop import Agent, AgentEvents
 from .config import Settings
@@ -124,6 +126,9 @@ class OpenJarvisGUI:
         self.speaker_error: str | None = None
         self.streaming_response_text = ""
         self.streaming_response_label: tk.Label | None = None
+        self.nav_buttons: dict[str, tk.Button] = {}
+        self.history_panel: tk.Frame | None = None
+        self.history_list_frame: tk.Frame | None = None
 
         try:
             self.settings = Settings.load()
@@ -390,41 +395,66 @@ class OpenJarvisGUI:
             cursor="hand2",
         )
         button.pack(fill="x", pady=2)
+        self.nav_buttons[label] = button
 
     def _select_nav(self, label: str) -> None:
-        """Update the selected navigation item without leaving the preview screen."""
+        """Select Chat or display the saved-conversations view."""
         self.active_nav = label
-        for child in self.root.winfo_children()[0].winfo_children():
-            if isinstance(child, tk.Button):
-                selected = child.cget("text").endswith(label)
-                child.configure(
-                    bg=PANEL_LIGHT if selected else PANEL,
-                    fg=CYAN if selected else MUTED,
-                    font=(FONT, 10, "bold" if selected else "normal"),
-                )
+        for name, button in self.nav_buttons.items():
+            selected = name == label
+            button.configure(
+                bg=PANEL_LIGHT if selected else PANEL,
+                fg=CYAN if selected else MUTED,
+                font=(FONT, 10, "bold" if selected else "normal"),
+            )
+        if label == "History":
+            self._show_history()
+        else:
+            self._show_chat()
 
     def _build_chat_panel(self) -> None:
         main = tk.Frame(self.root, bg=BG, padx=24, pady=20)
+        self.main_panel = main
         main.grid(row=0, column=1, sticky="nsew")
         main.grid_rowconfigure(1, weight=1)
         main.grid_columnconfigure(0, weight=1)
 
         header = tk.Frame(main, bg=BG)
         header.grid(row=0, column=0, sticky="ew", pady=(0, 18))
-        tk.Label(header, text="Command Center", bg=BG, fg=TEXT,
-                 font=(FONT, 19, "bold")).pack(side="left")
-        tk.Label(header, text="  /  CHAT", bg=BG, fg=CYAN,
-                 font=(FONT, 9, "bold")).pack(side="left", pady=(7, 0))
+        self.view_title_label = tk.Label(
+            header, text="Command Center", bg=BG, fg=TEXT, font=(FONT, 19, "bold")
+        )
+        self.view_title_label.pack(side="left")
+        self.view_section_label = tk.Label(
+            header, text="  /  CHAT", bg=BG, fg=CYAN, font=(FONT, 9, "bold")
+        )
+        self.view_section_label.pack(side="left", pady=(7, 0))
         tk.Label(header, text="●  ALL SYSTEMS NOMINAL", bg=BG, fg=GREEN,
                  font=(FONT, 8, "bold")).pack(side="right", pady=(7, 0))
+        self.new_chat_button = tk.Button(
+            header,
+            text="NEW CHAT",
+            command=self._new_conversation,
+            bg=PANEL_LIGHT,
+            fg=CYAN,
+            activebackground=PANEL_HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=7,
+            font=(FONT, 8, "bold"),
+            cursor="hand2",
+        )
+        self.new_chat_button.pack(side="right", padx=(0, 12), pady=(2, 0))
 
-        chat_card = tk.Frame(main, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
-        chat_card.grid(row=1, column=0, sticky="nsew")
-        chat_card.grid_rowconfigure(0, weight=1)
-        chat_card.grid_columnconfigure(0, weight=1)
+        self.chat_card = tk.Frame(main, bg=PANEL, highlightbackground=LINE, highlightthickness=1)
+        self.chat_card.grid(row=1, column=0, sticky="nsew")
+        self.chat_card.grid_rowconfigure(0, weight=1)
+        self.chat_card.grid_columnconfigure(0, weight=1)
 
-        self.chat_canvas = tk.Canvas(chat_card, bg=PANEL, highlightthickness=0, bd=0)
-        scrollbar = tk.Scrollbar(chat_card, orient="vertical", command=self.chat_canvas.yview,
+        self.chat_canvas = tk.Canvas(self.chat_card, bg=PANEL, highlightthickness=0, bd=0)
+        scrollbar = tk.Scrollbar(self.chat_card, orient="vertical", command=self.chat_canvas.yview,
                                  bg=PANEL, troughcolor=PANEL)
         self.chat_canvas.configure(yscrollcommand=scrollbar.set)
         self.chat_canvas.grid(row=0, column=0, sticky="nsew", padx=(12, 0), pady=12)
@@ -437,13 +467,13 @@ class OpenJarvisGUI:
         self.chat_canvas.bind("<Configure>", self._resize_message_frame)
         self.chat_canvas.bind_all("<MouseWheel>", self._scroll_chat)
 
-        composer = tk.Frame(main, bg=PANEL, padx=12, pady=10,
-                            highlightbackground=LINE, highlightthickness=1)
-        composer.grid(row=2, column=0, sticky="ew", pady=(14, 0))
-        composer.grid_columnconfigure(0, weight=1)
+        self.composer = tk.Frame(main, bg=PANEL, padx=12, pady=10,
+                                 highlightbackground=LINE, highlightthickness=1)
+        self.composer.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        self.composer.grid_columnconfigure(0, weight=1)
         self.input_var = tk.StringVar()
         self.input = tk.Entry(
-            composer, textvariable=self.input_var, bg=PANEL, fg=TEXT,
+            self.composer, textvariable=self.input_var, bg=PANEL, fg=TEXT,
             insertbackground=CYAN, relief="flat", bd=0, font=(FONT, 11),
         )
         self.input.grid(row=0, column=0, sticky="ew", ipady=7, padx=(4, 12))
@@ -452,14 +482,310 @@ class OpenJarvisGUI:
         self.input.bind("<FocusIn>", self._clear_placeholder)
         self.input.bind("<Return>", self._send_from_keyboard)
         self.send_button = tk.Button(
-            composer, text="SEND  ➤", command=self._send_message,
+            self.composer, text="SEND  ➤", command=self._send_message,
             bg=BLUE, fg="white", activebackground=CYAN, activeforeground=BG,
             relief="flat", bd=0, padx=16, pady=8, font=(FONT, 9, "bold"),
             cursor="hand2",
         )
         self.send_button.grid(row=0, column=1)
-        tk.Label(main, text="Enter to send   ·   Groq AI",
-                 bg=BG, fg=MUTED, font=(FONT, 8)).grid(row=3, column=0, sticky="e", pady=(7, 0))
+        self.chat_footer = tk.Label(
+            main, text="Enter to send   ·   Groq AI", bg=BG, fg=MUTED, font=(FONT, 8)
+        )
+        self.chat_footer.grid(row=3, column=0, sticky="e", pady=(7, 0))
+
+    def _show_chat(self) -> None:
+        if self.history_panel is not None:
+            self.history_panel.grid_remove()
+        self.chat_card.grid()
+        self.composer.grid()
+        self.chat_footer.grid()
+        self.view_title_label.configure(text="Command Center")
+        self.view_section_label.configure(text="  /  CHAT")
+
+    def _show_history(self) -> None:
+        self.chat_card.grid_remove()
+        self.composer.grid_remove()
+        self.chat_footer.grid_remove()
+        self.view_title_label.configure(text="Conversations")
+        self.view_section_label.configure(text="  /  HISTORY")
+        if self.history_panel is None:
+            self._build_history_panel()
+        self.history_panel.grid(row=1, column=0, rowspan=3, sticky="nsew")
+        self._refresh_history_list()
+
+    def _build_history_panel(self) -> None:
+        panel = tk.Frame(
+            self.main_panel,
+            bg=PANEL,
+            padx=16,
+            pady=14,
+            highlightbackground=LINE,
+            highlightthickness=1,
+        )
+        self.history_panel = panel
+        panel.grid_rowconfigure(1, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        heading = tk.Frame(panel, bg=PANEL)
+        heading.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        tk.Label(
+            heading, text="SAVED CONVERSATIONS", bg=PANEL, fg=CYAN,
+            font=(FONT, 9, "bold"),
+        ).pack(side="left")
+        tk.Button(
+            heading,
+            text="REFRESH",
+            command=self._refresh_history_list,
+            bg=PANEL_LIGHT,
+            fg=TEXT,
+            activebackground=PANEL_HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=6,
+            font=(FONT, 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right")
+
+        list_host = tk.Frame(panel, bg=PANEL)
+        list_host.grid(row=1, column=0, sticky="nsew")
+        list_host.grid_rowconfigure(0, weight=1)
+        list_host.grid_columnconfigure(0, weight=1)
+        canvas = tk.Canvas(list_host, bg=PANEL, highlightthickness=0)
+        scrollbar = tk.Scrollbar(list_host, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        self.history_list_frame = tk.Frame(canvas, bg=PANEL)
+        list_window = canvas.create_window((0, 0), window=self.history_list_frame, anchor="nw")
+        self.history_list_frame.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>", lambda event: canvas.itemconfigure(list_window, width=event.width)
+        )
+
+        tk.Button(
+            panel,
+            text="＋  NEW CONVERSATION",
+            command=self._new_conversation,
+            bg=BLUE,
+            fg="white",
+            activebackground=CYAN,
+            activeforeground=BG,
+            relief="flat",
+            bd=0,
+            padx=14,
+            pady=9,
+            font=(FONT, 9, "bold"),
+            cursor="hand2",
+        ).grid(row=2, column=0, sticky="ew", pady=(10, 0))
+
+    def _refresh_history_list(self) -> None:
+        if self.history_list_frame is None:
+            return
+        for child in self.history_list_frame.winfo_children():
+            child.destroy()
+        if self.agent is None:
+            tk.Label(
+                self.history_list_frame,
+                text="Conversation storage is unavailable.",
+                bg=PANEL,
+                fg=MUTED,
+                font=(FONT, 10),
+            ).pack(anchor="w", padx=8, pady=12)
+            return
+        conversations = self.agent.list_conversations()
+        if not conversations:
+            tk.Label(
+                self.history_list_frame,
+                text="No saved conversations yet.",
+                bg=PANEL,
+                fg=MUTED,
+                font=(FONT, 10),
+            ).pack(anchor="w", padx=8, pady=12)
+            return
+        for conversation in conversations:
+            row = tk.Frame(
+                self.history_list_frame,
+                bg=PANEL_LIGHT,
+                padx=12,
+                pady=10,
+                highlightbackground=LINE,
+                highlightthickness=1,
+            )
+            row.pack(fill="x", pady=5)
+            details = tk.Frame(row, bg=PANEL_LIGHT)
+            details.pack(side="left", fill="x", expand=True)
+            tk.Label(
+                details,
+                text=conversation.title,
+                bg=PANEL_LIGHT,
+                fg=TEXT,
+                anchor="w",
+                font=(FONT, 10, "bold"),
+            ).pack(fill="x")
+            tk.Label(
+                details,
+                text=(
+                    f"{self._display_timestamp(conversation.updated_at)}  ·  "
+                    f"{conversation.message_count} messages"
+                ),
+                bg=PANEL_LIGHT,
+                fg=MUTED,
+                anchor="w",
+                font=(FONT, 8),
+            ).pack(fill="x", pady=(4, 0))
+            actions = tk.Frame(row, bg=PANEL_LIGHT)
+            actions.pack(side="right", padx=(10, 0))
+            self._history_action(
+                actions, "OPEN", lambda cid=conversation.id: self._open_conversation(cid), CYAN
+            ).pack(side="left", padx=3)
+            self._history_action(
+                actions, "RENAME", lambda cid=conversation.id: self._rename_conversation(cid)
+            ).pack(side="left", padx=3)
+            self._history_action(
+                actions,
+                "DELETE",
+                lambda cid=conversation.id: self._delete_conversation(cid),
+                "#ff8290",
+            ).pack(side="left", padx=3)
+
+    @staticmethod
+    def _history_action(
+        parent: tk.Widget,
+        label: str,
+        command: Callable[[], None],
+        foreground: str = TEXT,
+    ) -> tk.Button:
+        return tk.Button(
+            parent,
+            text=label,
+            command=command,
+            bg=PANEL,
+            fg=foreground,
+            activebackground=PANEL_HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=6,
+            font=(FONT, 7, "bold"),
+            cursor="hand2",
+        )
+
+    def _open_conversation(self, conversation_id: str) -> None:
+        if self.processing:
+            messagebox.showinfo("Request in progress", "Wait for the current response to finish.")
+            return
+        if self.agent is None or not self.agent.load_conversation(conversation_id):
+            messagebox.showerror(
+                "Conversation unavailable", "This conversation could not be opened."
+            )
+            self._refresh_history_list()
+            return
+        self._clear_chat_messages()
+        for entry in self.agent.conversation_messages(conversation_id):
+            message = entry.message
+            if message.role == "user":
+                self._add_message(
+                    "user", message.content or "", self._display_timestamp(entry.created_at)
+                )
+            elif message.role == "assistant" and message.content:
+                self._add_message(
+                    "assistant", message.content, self._display_timestamp(entry.created_at)
+                )
+        self.streaming_response_label = None
+        self.streaming_response_text = ""
+        self._select_nav("Chat")
+
+    @staticmethod
+    def _display_timestamp(timestamp: str) -> str:
+        try:
+            return (
+                datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S")
+                .replace(tzinfo=timezone.utc)
+                .astimezone()
+                .strftime("%b %d, %Y %H:%M")
+            )
+        except ValueError:
+            return timestamp
+
+    def _rename_conversation(self, conversation_id: str) -> None:
+        if self.processing:
+            messagebox.showinfo("Request in progress", "Wait for the current response to finish.")
+            return
+        if self.agent is None:
+            return
+        existing = next(
+            (item for item in self.agent.list_conversations() if item.id == conversation_id),
+            None,
+        )
+        if existing is None:
+            self._refresh_history_list()
+            return
+        title = simpledialog.askstring(
+            "Rename conversation",
+            "Conversation name:",
+            initialvalue=existing.title,
+            parent=self.root,
+        )
+        if title is None:
+            return
+        try:
+            if not self.agent.rename_conversation(conversation_id, title):
+                messagebox.showerror("Rename failed", "This conversation no longer exists.")
+        except ValueError as exc:
+            messagebox.showerror("Rename failed", str(exc))
+        self._refresh_history_list()
+
+    def _delete_conversation(self, conversation_id: str) -> None:
+        if self.processing:
+            messagebox.showinfo("Request in progress", "Wait for the current response to finish.")
+            return
+        if self.agent is None:
+            return
+        if not messagebox.askyesno(
+            "Delete conversation",
+            "Delete this saved conversation and all of its messages? This cannot be undone.",
+            parent=self.root,
+        ):
+            return
+        was_active = self.agent.conversation_id == conversation_id
+        if not self.agent.delete_conversation(conversation_id):
+            messagebox.showerror("Delete failed", "This conversation no longer exists.")
+            self._refresh_history_list()
+            return
+        if was_active:
+            self._new_conversation(show_welcome=True, create_agent_conversation=False)
+        else:
+            self._refresh_history_list()
+
+    def _new_conversation(
+        self, show_welcome: bool = True, *, create_agent_conversation: bool = True
+    ) -> None:
+        if self.processing:
+            messagebox.showinfo("Request in progress", "Wait for the current response to finish.")
+            return
+        if self.agent is not None and create_agent_conversation:
+            self.agent.start_new_conversation()
+        self._refresh_history_list()
+        self._clear_chat_messages()
+        self.streaming_response_label = None
+        self.streaming_response_text = ""
+        self._select_nav("Chat")
+        if show_welcome:
+            self._add_message(
+                "assistant",
+                "Systems online. Send a message to start a conversation with OpenJarvis.",
+                "JARVIS  /  READY",
+            )
+
+    def _clear_chat_messages(self) -> None:
+        for child in self.message_frame.winfo_children():
+            child.destroy()
 
     def _build_status_panel(self) -> None:
         side = tk.Frame(self.root, bg=PANEL, padx=18, pady=24)
@@ -612,6 +938,7 @@ class OpenJarvisGUI:
         with self.tts_queue_lock:
             self.pending_speech_completions += 1
         self.send_button.configure(state=tk.DISABLED, text="WORKING...")
+        self.new_chat_button.configure(state=tk.DISABLED)
         worker = threading.Thread(target=self._ask_agent, args=(message,), daemon=True)
         worker.start()
 
@@ -773,6 +1100,9 @@ class OpenJarvisGUI:
         self.audio_status_label.configure(text="IDLE", fg=MUTED)
         self.processing = False
         self.send_button.configure(state=tk.NORMAL, text="SEND  ➤")
+        new_chat_button = getattr(self, "new_chat_button", None)
+        if new_chat_button is not None:
+            new_chat_button.configure(state=tk.NORMAL)
         self.input.focus_set()
 
     def _process_queue(self) -> None:
@@ -795,6 +1125,9 @@ class OpenJarvisGUI:
                     self._add_message("assistant", f"Speech failed: {message}")
                 elif kind == "agent_done":
                     self.agent_request_done = True
+                    history_panel = getattr(self, "history_panel", None)
+                    if history_panel is not None and history_panel.winfo_manager():
+                        self._refresh_history_list()
                     self._finish_request_if_ready()
                 elif kind == "speech_done":
                     self.speech_request_done = True
